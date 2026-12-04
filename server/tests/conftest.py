@@ -33,6 +33,13 @@ def fresh_env(tmp_path, monkeypatch, request):
     # never read the developer's Claude Code sessions or run the real `claude`
     monkeypatch.setenv("AUTOBENCH_CLAUDE_HOME", str(tmp_path / "claude-home"))
     monkeypatch.setenv("AUTOBENCH_CLAUDE_BIN", str(tmp_path / "no-claude"))
+    # never read the real Claude account pool or tokens, nor hand runs the developer's Financier MCP
+    monkeypatch.setenv("AUTOBENCH_CLAUDE_POOL", "0")
+    monkeypatch.setenv("AUTOBENCH_CLAUDE_TOKENS_FILE", str(tmp_path / "no-tokens.json"))
+    monkeypatch.setenv("AUTOBENCH_FINANCIER_MCP", "off")
+    from autobench.services import claude_accounts
+
+    claude_accounts.refresh()
     # never serve the developer's Financier build or read the real Firestore from unit tests
     monkeypatch.setenv("AUTOBENCH_FINANCIER_DIR", str(tmp_path / "no-financier"))
     monkeypatch.setenv("AUTOBENCH_FIREBASE_PROJECT", "test-project")

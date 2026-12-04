@@ -23,7 +23,7 @@ from .services.broker import BrokerError
 from .schemas import AccountSelect, AnalysisIn, AnnotationIn, AnnotationPatch, BrokerConnection, ChartView, ClosePosition, NoteIn
 from .schemas import OrderModify, OrderSpec
 from .services import alerts as alerts_svc
-from .services import claude_code
+from .services import claude_accounts, claude_code
 from .services import financier as financier_svc
 from .services import journal, portfolio
 from .services.statements import StatementError
@@ -279,6 +279,11 @@ class ClaudePrompt(BaseModel):
 
 class ClaudeAgent(BaseModel):
     session: str | None = None
+
+
+class ClaudeAccountPick(BaseModel):
+    account: str = Field(..., max_length=200, description='An account id or label; "auto" lets Autobench choose')
+    hours: float | None = Field(None, gt=0, le=192)
 
 
 class WatchlistPatch(BaseModel):
@@ -1010,6 +1015,20 @@ def create_app() -> FastAPI:
     @app.put("/api/claude/system-prompt", dependencies=guard)
     def claude_prompt_put(body: ClaudePrompt):
         return claude_code.set_system_prompt(body.text, "user", body.note)
+
+    @app.exception_handler(claude_accounts.AccountError)
+    async def _account_error(_r: Request, e: claude_accounts.AccountError):
+        return JSONResponse({"detail": str(e), "code": e.code}, status_code=e.status)
+
+    @app.get("/api/claude/accounts", dependencies=guard)
+    def claude_accounts_get(refresh: bool = False):
+        if refresh:
+            claude_accounts.refresh()
+        return claude_accounts.status()
+
+    @app.put("/api/claude/accounts", dependencies=guard)
+    def claude_accounts_pick(body: ClaudeAccountPick):
+        return claude_accounts.use(body.account, body.hours, by="user")
 
     @app.put("/api/claude/agent", dependencies=guard)
     def claude_agent_set(body: ClaudeAgent):

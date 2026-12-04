@@ -708,6 +708,9 @@ class App {
             if (p is ClaudePage) p.openPrompt();
           });
         }
+      case 'claude.accounts':
+        final cp = _pageObjects['claude'];
+        if (cp is ClaudePage) cp.onEvent(e);
       case 'claude.run' || 'claude.event' || 'claude.agent':
         final cp = _pageObjects['claude'];
         if (cp is ClaudePage) cp.onEvent(e);

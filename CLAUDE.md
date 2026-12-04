@@ -103,4 +103,12 @@ app/                Dart web UI compiled to JS with dart2js (only dependency: pa
   keys are refused). IAP admits only the owner and `iap.py` verifies its header; the in-container MCP uses a
   per-process token. Credentials: `tool/set_autobench_credentials.sh` → Secret Manager `autobench-credentials`.
   One-off state copy: `AUTOBENCH_STATE_PROJECT=vral-altos autobench state-upload --from <db> --yes`.
+- **Claude accounts** (`services/claude_accounts.py`): runs from the Claude page rotate over the Vral Altos account
+  pool (platform `agent_mesh/state`, read-only here; tokens from Secret Manager `claude-tokens` on the Mac, the mounted
+  file in the cloud, passed as CLAUDE_CODE_OAUTH_TOKEN so sessions stay in one Claude home). Choice mirrors the mesh's
+  AccountPool for light work; the UI picker (Claude page, "Claude account") or MCP `claude_account_use` pins one, even
+  over a recorded limit. A run refused for usage (`rate_limit_event` rejected / limit text) continues on the next
+  account (`--resume`). Usage Autobench sees is kept in its state (`claude:accounts`) and merged with the mesh's.
+  Every run gets `--mcp-config` with Autobench's MCP and, when found, the Financier MCP (`AUTOBENCH_FINANCIER_MCP`;
+  its changes stay approval-gated, actor `agent:autobench`). Tests turn the pool off (`AUTOBENCH_CLAUDE_POOL=0`).
 - Config via `.env` at the repo root (see `.env.example`). Never commit `.env`.

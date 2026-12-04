@@ -274,7 +274,9 @@ class ChatView {
         tools.add(p);
       } else if (p['kind'] == 'text') {
         flush();
-        children.add(markdown(p['text'] as String? ?? ''));
+        children.add(markdown(p['text'] as String? ?? ''));      } else if (p['kind'] == 'notice') {
+        flush();
+        children.add(h('div.cc-notice.muted.small', [icon('refresh', size: 12), p['text'] as String? ?? '']));
       }
     }
     flush();

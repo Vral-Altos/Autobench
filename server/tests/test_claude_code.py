@@ -20,7 +20,8 @@ FAKE = r'''#!{python}
 import json, sys, time, uuid
 args = sys.argv[1:]
 text = sys.stdin.read()
-open({log!r}, "a").write(json.dumps({{"args": args, "text": text}}) + "\n")
+import os
+open({log!r}, "a").write(json.dumps({{"args": args, "text": text, "token": os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")}}) + "\n")
 def out(m): print(json.dumps(m), flush=True)
 if args[:2] == ["auth", "status"]:
     import os
@@ -30,6 +31,11 @@ if args[:2] == ["auth", "status"]:
 sid = args[args.index("--resume") + 1] if "--resume" in args else args[args.index("--session-id") + 1]
 if "--fork-session" in args: sid = {fork!r}
 out({{"type": "system", "subtype": "init", "session_id": sid, "cwd": "."}})
+if os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") == "sk-ant-oat-LIMITED":
+    out({{"type": "rate_limit_event", "rate_limit_info": {{"status": "rejected", "unifiedWindows": {{
+        "five_hour": {{"utilization": 1.0, "resetsAt": 4102444800, "status": "rejected"}}}}}}}})
+    out({{"type": "result", "subtype": "success", "is_error": True, "result": "You've hit your usage limit"}})
+    sys.exit(1)
 if "SLOW" in text: time.sleep(30)
 if "FAIL" in text:
     print("boom", file=sys.stderr); sys.exit(3)
@@ -347,3 +353,119 @@ def test_cloud_account_token_and_home_reach_claude_but_secrets_do_not(tmp_path, 
     monkeypatch.setenv("AUTOBENCH_CLAUDE_TOKEN_REF", "missing")
     get_settings.cache_clear()
     assert "CLAUDE_CODE_OAUTH_TOKEN" not in claude_code._env()
+
+
+# --- account rotation (claude_accounts) ------------------------------------------------------------------------
+
+
+@pytest.fixture
+def pool(monkeypatch):
+    from autobench.services import claude_accounts
+
+    state = {"accounts": [{"id": "mac", "label": "OBSiD", "tokenRef": None},
+                          {"id": "pers", "label": "SiD", "tokenRef": "account-pers"},
+                          {"id": "work", "label": "Work", "tokenRef": "account-work"}],
+             "usage": {}, "pin": {"accountId": "mac"}}
+    tokens = {"account-pers": "sk-ant-oat01-pers", "account-work": "sk-ant-oat01-work"}
+    monkeypatch.setattr(claude_accounts, "_fetch_pool", lambda: state)
+    monkeypatch.setattr(claude_accounts, "_fetch_tokens", lambda: tokens)
+    claude_accounts.refresh()
+    return {"state": state, "tokens": tokens}
+
+
+def _usage(five, resets_in_h=2.0, status="allowed", seven=0.1):
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+    iso = lambda t: t.isoformat().replace("+00:00", "Z")
+    return {"fiveHour": {"utilization": five, "resetsAt": iso(now + timedelta(hours=resets_in_h)), "status": status},
+            "sevenDay": {"utilization": seven, "resetsAt": iso(now + timedelta(days=3)), "status": "allowed"},
+            "limitedUntil": None, "updatedAt": iso(now)}
+
+
+def test_rotation_spends_the_window_that_resets_soonest_and_avoids_accounts_near_a_limit(pool):
+    from autobench.services import claude_accounts as ca
+
+    u = pool["state"]["usage"]
+    u["mac"] = _usage(0.9)  # near its limit
+    u["pers"] = _usage(0.5, resets_in_h=0.5)  # resets soon with room left: spend it
+    u["work"] = _usage(0.1, resets_in_h=4)
+    assert ca.choose()["id"] == "pers", "the mesh's own pin is not Autobench's: only the UI pick pins"
+    u["pers"] = _usage(0.8, resets_in_h=0.5)  # under 30% left: the most headroom instead
+    assert ca.choose()["id"] == "work"
+    u["work"] = _usage(0.95)
+    u["pers"] = _usage(0.9)
+    assert ca.choose()["id"] == "mac", "every account near a limit: the most headroom"
+
+
+def test_a_run_refused_for_usage_continues_on_another_account(claude, client, pool):
+    from autobench.services import claude_accounts as ca
+
+    pool["tokens"]["account-pers"] = "sk-ant-oat-LIMITED"
+    pool["state"]["usage"] = {"mac": _usage(0.99), "pers": _usage(0.2, resets_in_h=0.5), "work": _usage(0.4)}
+    ca.refresh()
+    r = client.post(f"/api/claude/sessions/{SID}/messages", json={"text": "hello"}, headers=H).json()
+    assert r["account"] == "pers"
+    assert _wait(lambda: (run := claude_code.runs.get(r["run_id"])) and run.state != "running")
+    run = claude_code.runs.get(r["run_id"])
+    assert run.state == "done" and run.account == "work" and run.tried == ["pers", "work"]
+    calls = [c for c in _calls(claude) if "-p" in c["args"]]
+    assert [c["token"] for c in calls] == ["sk-ant-oat-LIMITED", "sk-ant-oat01-work"]
+    assert calls[1]["args"][:4] == calls[0]["args"][:4] and calls[1]["text"] == "hello"
+    st = ca.status()
+    pers = next(a for a in st["accounts"] if a["id"] == "pers")
+    assert pers["limitedUntil"] and not pers["canRun"]
+    assert st["next"] == "work"
+
+
+def test_the_manual_pick_overrides_rotation_until_set_back_to_auto(claude, client, pool):
+    pool["state"]["usage"] = {"mac": _usage(0.1), "pers": _usage(1.0, status="rejected"), "work": _usage(0.1)}
+    pool["state"]["usage"]["pers"]["limitedUntil"] = pool["state"]["usage"]["pers"]["fiveHour"]["resetsAt"]
+    st = client.get("/api/claude/accounts", headers=H).json()
+    assert st["mode"] == "auto" and st["next"] != "pers"
+    st = client.put("/api/claude/accounts", json={"account": "SiD", "hours": 2}, headers=H).json()
+    assert st["mode"] == "pinned" and st["pin"]["accountId"] == "pers" and st["next"] == "pers"
+    r = client.post(f"/api/claude/sessions/{SID}/messages", json={"text": "hi"}, headers=H).json()
+    assert r["account"] == "pers"
+    _wait(lambda: not claude_code.runs.active())
+    assert client.put("/api/claude/accounts", json={"account": "nobody"}, headers=H).status_code == 400
+    assert client.put("/api/claude/accounts", json={"account": "auto"}, headers=H).json()["mode"] == "auto"
+    assert client.get("/api/claude/accounts").status_code in (401, 403), "the picker takes the local-UI guard"
+
+
+def test_every_account_limited_is_reported_not_run(claude, client, pool):
+    u = pool["state"]["usage"]
+    for a in ("mac", "pers", "work"):
+        u[a] = _usage(1.0, status="rejected")
+        u[a]["limitedUntil"] = u[a]["fiveHour"]["resetsAt"]
+    r = client.post(f"/api/claude/sessions/{SID}/messages", json={"text": "hi"}, headers=H)
+    assert r.status_code == 429 and r.json()["code"] == "limited"
+    assert not [c for c in _calls(claude) if "-p" in c["args"]]
+
+
+def test_runs_get_autobench_and_financier_mcps(claude, client, tmp_path, monkeypatch):
+    from autobench import iap
+    from autobench.config import get_settings
+
+    fin = tmp_path / "financier_mcp"
+    fin.write_text("#!/bin/sh\n")
+    monkeypatch.setenv("AUTOBENCH_FINANCIER_MCP", str(fin))
+    get_settings.cache_clear()
+    r = client.post(f"/api/claude/sessions/{SID}/messages", json={"text": "hi"}, headers=H).json()
+    _wait(lambda: not claude_code.runs.active())
+    args = [c for c in _calls(claude) if "-p" in c["args"]][-1]["args"]
+    cfg = json.loads(open(args[args.index("--mcp-config") + 1]).read())["mcpServers"]
+    assert cfg["autobench"]["url"].endswith("/mcp") and cfg["autobench"]["headers"][iap.INTERNAL_HEADER]
+    assert cfg["financier"] == {"type": "stdio", "command": str(fin), "args": [], "env": {"VA_AGENT": "autobench"}}
+    assert oct(os.stat(args[args.index("--mcp-config") + 1]).st_mode & 0o777) == "0o600"
+    assert r["account"] == "host"
+
+
+def test_agent_can_read_and_pick_accounts_over_mcp(pool):
+    from autobench import mcp_server
+
+    st = json.loads(mcp_server.claude_accounts_status())
+    assert [a["id"] for a in st["accounts"]] == ["mac", "pers", "work"]
+    assert "sk-ant" not in json.dumps(st), "tokens never leave the server"
+    json.loads(mcp_server.claude_account_use("work", reason="user asked"))
+    assert json.loads(mcp_server.claude_accounts_status())["pin"]["setBy"] == mcp_server.AUTHOR

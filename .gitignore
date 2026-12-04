@@ -26,3 +26,4 @@ app/build/
 # Run scripts
 server/data/autobench.pid
 server/data/autobench.log
+server/data/claude_mcp.json

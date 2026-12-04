@@ -990,6 +990,11 @@ button.panel-title:hover { background: var(--hover); }
 .cc-side { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--border); background: var(--panel); }
 .cc-side-head { display: flex; gap: 6px; align-items: center; padding: 10px; border-bottom: 1px solid var(--border); }
 .cc-search { flex: 1; min-width: 0; }
+.cc-side-account { display: flex; gap: 8px; align-items: center; justify-content: space-between; padding: 6px 10px; border-bottom: 1px solid var(--border); }
+.cc-account { white-space: nowrap; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.cc-account.on { border-color: var(--accent); }
+.cc-account.danger { color: var(--down, #e5534b); }
+.cc-notice { display: flex; gap: 6px; align-items: center; margin: 4px 0; }
 .cc-list { overflow: auto; flex: 1; padding: 4px; }
 .cc-row { display: grid; gap: 1px; width: 100%; text-align: left; background: none; border: 0; border-radius: var(--radius-sm); padding: 8px 10px; color: inherit; }
 .cc-row:hover { background: var(--hover); }

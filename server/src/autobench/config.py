@@ -91,6 +91,11 @@ class Settings(BaseSettings):
     # tokenRef -> OAuth token, mounted as a file). Empty: the host's own Claude login.
     autobench_claude_token_ref: str = ""
     autobench_claude_tokens_file: str = "/secrets/claude-tokens/tokens.json"
+    # Rotate over the Vral Altos Claude account pool (platform `agent_mesh/state`, tokens from `claude-tokens`).
+    autobench_claude_pool: bool = True
+    # The Financier MCP handed to every run (live Financier data and approval-gated changes). Default: the sibling
+    # build ../Financier/server/build/financier_mcp, else $VA_BIN/financier_mcp; "off" to leave it out.
+    autobench_financier_mcp: str = ""
 
     @property
     def alpaca_enabled(self) -> bool:

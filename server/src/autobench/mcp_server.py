@@ -22,7 +22,7 @@ from .services import financier as financier_svc
 from .services import news as news_svc
 from .services import options as options_svc
 from .services import alerts as alerts_svc
-from .services import chart_layers, claude_code, journal, macro, patterns, portfolio, risk, screener, technicals, workspace
+from .services import chart_layers, claude_accounts, claude_code, journal, macro, patterns, portfolio, risk, screener, technicals, workspace
 from .services.events import bus
 from .services.trading import trading
 from .services.qbench import confluence as qconf
@@ -1172,6 +1172,25 @@ def update_system_prompt(
         raise ValueError("Give a reason for the change")
     p = claude_code.set_system_prompt(text, by=AUTHOR, note=reason)
     return {"ok": True, "updated_at": p["updated_at"], "length": len(p["text"])}
+
+
+@tool()
+def claude_accounts_status() -> Any:
+    """The Claude accounts Autobench's Claude runs rotate over: usage (5-hour and 7-day windows), headroom, which
+    can run, the manual pick if any, and which account the next message runs on. Use it when the user asks about
+    accounts or usage limits, or before claude_account_use."""
+    return claude_accounts.status()
+
+
+@tool()
+def claude_account_use(
+    account: Annotated[str, Field(description='An account id or label from claude_accounts_status; "auto" clears the pick')],
+    hours: Annotated[float | None, Field(gt=0, le=192, description="How long the pick holds; omit: until changed")] = None,
+    reason: Annotated[str | None, Field(description="One line on why; shown to the user")] = None,
+) -> Any:
+    """Pin the Claude account Autobench runs on, or return to automatic rotation ("auto"). Only when the user asks
+    to switch, rotate or pin an account. Applies from the next message (a running reply keeps its account)."""
+    return claude_accounts.use(account, hours, by=AUTHOR, reason=reason)
 
 
 @tool()

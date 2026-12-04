@@ -27,6 +27,10 @@ class ClaudePage {
   List<J> _sessions = [];
   String? _loadError;
 
+  /// The Claude account picker: automatic rotation over the Vral Altos pool, or the account the user pins.
+  late final HTMLButtonElement _accountBtn;
+  J _accounts = const J(null);
+
   String get _sel => store.pref<String>('claude.session');
   set _sel(String v) => store.setPref('claude.session', v);
 
@@ -34,9 +38,17 @@ class ClaudePage {
   String? get _agent => claudeStatus.value['agent'].s;
 
   ClaudePage() {
-    _chat = ChatView(onRunEnded: _loadSessions);
+    _chat = ChatView(onRunEnded: () {
+      _loadSessions();
+      _loadAccounts();
+    });
     _prompt = _PromptEditor(onClose: () => _showPrompt(false));
     append(_chatBox, [_chat.thread, _chat.composer]);
+    _accountBtn = h('button.btn.small.cc-account', 'Account', {
+      'type': 'button',
+      'aria-label': 'Claude account',
+      'data-tip': 'Claude account: automatic rotation, or pick one when it fails',
+    }, {'click': (_) => _accountMenu()}) as HTMLButtonElement;
     _search = h('input.input.cc-search', null, {'type': 'search', 'placeholder': 'Search sessions', 'aria-label': 'Search sessions'},
         {'input': (_) => _renderList()}) as HTMLInputElement;
     append(root, [
@@ -53,6 +65,7 @@ class ClaudePage {
           h('button.btn.small.primary', [icon('plus', size: 14), 'New'], {'type': 'button', 'data-tip': 'Start a new session in a folder'},
               {'click': (_) => _newSession()}),
         ]),
+        h('div.cc-side-account', [h('span.muted.small', 'Claude account'), _accountBtn]),
         _list,
       ]),
       h('section.cc-main', [_head, _chatBox, _prompt.root]),
@@ -66,6 +79,7 @@ class ClaudePage {
   void onShow() {
     loadClaudeStatus();
     _loadSessions();
+    _loadAccounts();
     if (store.pref<String>('claude.prompt') == 'open') _showPrompt(true);
   }
 
@@ -102,6 +116,10 @@ class ClaudePage {
   }
 
   void onEvent(ServerEvent e) {
+    if (e.type == 'claude.accounts') {
+      _loadAccounts();
+      return;
+    }
     if (e.type == 'claude.agent') {
       loadClaudeStatus();
       return;
@@ -120,6 +138,91 @@ class ClaudePage {
       final running = e.data['state'].s == 'running';
       final sid = e.data['session_id'].s;
       if (sid != null && _sessions.any((s) => s['id'].s == sid && (s['running'].b ?? false) != running)) _loadSessions();
+    }
+  }
+
+  // ---------------------------------------------------------------- accounts
+
+  Future<void> _loadAccounts({bool refresh = false}) async {
+    try {
+      _accounts = await request('/api/claude/accounts${refresh ? '?refresh=true' : ''}');
+    } on ApiError catch (e) {
+      _accounts = J({'error': e.message});
+    }
+    _renderAccount();
+  }
+
+  String _accountLabel(String? id) {
+    for (final a in _accounts['accounts'].list) {
+      if (a['id'].s == id) return a['label'].s ?? id!;
+    }
+    return id ?? 'none';
+  }
+
+  void _renderAccount() {
+    final pinned = _accounts['mode'].s == 'pinned';
+    final err = _accounts['error'].s ?? _accounts['blocked'].s;
+    final next = _accounts['next'].s;
+    _accountBtn.textContent = err != null && next == null
+        ? 'None can run'
+        : pinned
+            ? 'Pinned · ${_accountLabel(_accounts['pin']['accountId'].s)}'
+            : 'Auto${next == null ? '' : ' · ${_accountLabel(next)}'}';
+    _accountBtn.classList.toggle('on', pinned);
+    _accountBtn.classList.toggle('danger', err != null && next == null);
+    _accountBtn.setAttribute('data-tip', err ??
+        (pinned
+            ? 'Pinned by ${_accounts['pin']['setBy'].s ?? 'you'}; choose Automatic to rotate again'
+            : 'Rotating automatically; the next message runs on ${_accountLabel(next)}'));
+  }
+
+  static String _when(String iso) {
+    final t = DateTime.tryParse(iso)?.toLocal();
+    if (t == null) return iso;
+    String two(int v) => v.toString().padLeft(2, '0');
+    return '${two(t.day)}/${two(t.month)} ${two(t.hour)}:${two(t.minute)}';
+  }
+
+  String _usageHint(J a) {
+    String win(String name, J w) => w.isNull ? '' : '$name ${w['used'].i ?? 0}%';
+    final parts = [
+      win('5h', a['fiveHour']),
+      win('7d', a['sevenDay']),
+      if (a['limitedUntil'].s != null) 'limited until ${_when(a['limitedUntil'].s!)}',
+      if (!(a['usable'].b ?? true)) 'not on this server',
+      a['credentials'].s ?? '',
+    ].where((p) => p.isNotEmpty);
+    return parts.join(' · ');
+  }
+
+  void _accountMenu() {
+    final pin = _accounts['pin']['accountId'].s;
+    final next = _accounts['next'].s;
+    showMenu([
+      const MenuItem.header('Claude account'),
+      MenuItem('Automatic', iconName: 'refresh', checked: pin == null,
+          hint: next == null ? 'No account can run now' : 'Rotates over the pool; next: ${_accountLabel(next)}',
+          onSelect: () => _pick('auto')),
+      const MenuItem.divider(),
+      for (final a in _accounts['accounts'].list)
+        MenuItem('${a['label'].s ?? a['id'].s}${(a['canRun'].b ?? false) ? '' : ' (limited)'}',
+            checked: pin == a['id'].s,
+            disabled: !(a['usable'].b ?? true),
+            hint: _usageHint(a),
+            onSelect: () => _pick(a['id'].s!)),
+      const MenuItem.divider(),
+      MenuItem('Refresh usage', iconName: 'refresh', onSelect: () => _loadAccounts(refresh: true)),
+    ], anchor: _accountBtn);
+  }
+
+  Future<void> _pick(String id) async {
+    try {
+      _accounts = await request('/api/claude/accounts', method: 'PUT', body: {'account': id});
+      _renderAccount();
+      toast(id == 'auto' ? 'Autobench chooses the account again.' : 'Messages run on ${_accountLabel(id)} until you change it.',
+          title: 'Claude account', ms: 3000);
+    } on ApiError catch (e) {
+      toast(e.message, kind: 'error', title: 'Claude account');
     }
   }
 

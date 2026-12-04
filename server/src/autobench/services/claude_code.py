@@ -31,6 +31,7 @@ from typing import Any
 
 from .. import db
 from ..config import get_settings
+from . import claude_accounts
 from .events import bus
 
 log = logging.getLogger(__name__)
@@ -459,10 +460,18 @@ class Run:
     result: dict | None = None
     forked_from: str | None = None
     view: dict | None = None
+    account: str | None = None  # the Claude account this attempt runs on (claude_accounts)
+    tried: list[str] = field(default_factory=list)
+    args: list[str] = field(default_factory=list)  # the command before the per-attempt flags
+    cmd: list[str] = field(default_factory=list)
+    five_hour: dict | None = None
+    seven_day: dict | None = None
+    usage_rejected: bool = False
 
     def public(self) -> dict:
         return {"run_id": self.id, "session_id": self.session_id, "state": self.state, "error": self.error,
-                "started": self.started, "result": self.result, "forked_from": self.forked_from}
+                "started": self.started, "result": self.result, "forked_from": self.forked_from,
+                "account": self.account}
 
 
 class Runs:
@@ -496,14 +505,17 @@ class Runs:
 runs = Runs()
 
 
-def _env() -> dict[str, str]:
-    """The environment for `claude`: Autobench's own secrets (broker, data keys) never reach it. In the cloud the
-    account comes from the `claude-tokens` secret and sessions live under the configured Claude home."""
+def _env(account: dict | None = None) -> dict[str, str]:
+    """The environment for `claude`: Autobench's own secrets (broker, data keys) never reach it. [account]: the pool
+    account to run as (its `claude-tokens` token, or the host login); None: the configured AUTOBENCH_CLAUDE_TOKEN_REF.
+    Sessions live under the configured Claude home either way, so every account sees the same sessions."""
     env = {k: v for k, v in os.environ.items() if not k.startswith(_SCRUB)}
     s = get_settings()
     if s.autobench_claude_home:
         env["CLAUDE_CONFIG_DIR"] = str(home())
-    if s.autobench_claude_token_ref:
+    if account is not None:
+        env.update(claude_accounts.env_for(account))
+    elif s.autobench_claude_token_ref:
         token = _account_token(s.autobench_claude_token_ref, s.autobench_claude_tokens_file)
         if token:
             env["CLAUDE_CODE_OAUTH_TOKEN"] = token
@@ -534,6 +546,11 @@ def _check(text: str) -> str:
         raise ClaudeError("Claude Code (the `claude` command) was not found; set AUTOBENCH_CLAUDE_BIN", 503, "missing")
     if not text.strip():
         raise ClaudeError("Message is empty")
+    return path
+
+
+def _check_host_login() -> None:
+    """A run on the host's own login needs it to be the Claude subscription (claude.ai), never an API key."""
     a = auth()
     if not a["ok"]:
         a = auth(refresh=True)
@@ -541,7 +558,6 @@ def _check(text: str) -> str:
         how = "not signed in" if not a["logged_in"] else f"signed in with {a['method'] or 'another method'}"
         raise ClaudeError(f"Claude Code is {how}. Run `claude` in a terminal and /login with your Claude subscription "
                           "(API keys are not used).", 403, "auth")
-    return path
 
 
 def send(ref: str, text: str, view: dict | None = None, fork: bool = False) -> dict:
@@ -587,23 +603,95 @@ def create(cwd: str, text: str, name: str | None = None, view: dict | None = Non
 
 
 def _start(run: Run, args: list[str]) -> dict:
+    """Starts [run] on the account the pool chooses (claude_accounts.choose)."""
+    run.args = list(args)
+    env = _launch(run, args)
+    runs.add(run)
+    _spawn(run, env)
+    return run.public()
+
+
+def _launch(run: Run, args: list[str]) -> dict[str, str]:
+    """Picks the account for this attempt and the full command line; ClaudeError when no account can run."""
+    try:
+        account = claude_accounts.choose(set(run.tried))
+        env = _env(account)
+    except claude_accounts.AccountError as e:
+        raise ClaudeError(str(e), e.status, e.code) from e
+    if not account.get("tokenRef"):
+        _check_host_login()
+    run.account = account["id"]
+    run.tried.append(account["id"])
+    run.five_hour = run.seven_day = None
+    run.usage_rejected = False
     # as the user configured it: no permission checks (prompts could not be answered from the app anyway)
-    args += ["--dangerously-skip-permissions", "--output-format", "stream-json", "--verbose"]
+    full = [*args, "--dangerously-skip-permissions", "--output-format", "stream-json", "--verbose"]
     prompt = _prompt_file()
     if prompt:
-        args += ["--append-system-prompt-file", str(prompt)]
+        full += ["--append-system-prompt-file", str(prompt)]
+    mcp = _mcp_file()
+    if mcp:
+        full += ["--mcp-config", str(mcp)]
+    run.cmd = full
+    return env
+
+
+def _spawn(run: Run, env: dict[str, str]) -> None:
     text = with_view(run.text, run.view)
     try:
-        run.proc = subprocess.Popen(args, cwd=run.cwd, env=_env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE, text=True, bufsize=1, start_new_session=True)
+        run.proc = subprocess.Popen(run.cmd, cwd=run.cwd, env=env, stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
+                                    start_new_session=True)
     except OSError as e:
         raise ClaudeError(f"Could not start Claude Code: {e}", 503) from e
-    runs.add(run)
     # the prompt goes on stdin so it never shows in the process list
     threading.Thread(target=_feed, args=(run, text), daemon=True).start()
     threading.Thread(target=_pump, args=(run,), daemon=True).start()
     bus.publish("claude.run", {**run.public(), "text": run.text, "view": run.view})
-    return run.public()
+
+
+def financier_mcp() -> str | None:
+    """The Financier MCP binary handed to runs, if there is one (AUTOBENCH_FINANCIER_MCP; "off" = none)."""
+    s = get_settings().autobench_financier_mcp
+    if s.strip().lower() == "off":
+        return None
+    if s:
+        return s if Path(s).expanduser().is_file() else None
+    here = Path(__file__).resolve()
+    candidates = [p / "Financier/server/build/financier_mcp" for p in here.parents if (p / "Financier").is_dir()]
+    if os.environ.get("VA_BIN"):
+        candidates.append(Path(os.environ["VA_BIN"]) / "financier_mcp")
+    return next((str(c) for c in candidates if c.is_file()), None)
+
+
+def mcp_servers() -> dict[str, dict]:
+    """The MCP servers every run gets, wherever its folder is: Autobench's own (live market data, the chart, the
+    portfolio; trading only as proposals the operator approves in the UI) and Financier's (live balances, plan and
+    approval-gated changes)."""
+    from .. import iap
+
+    port = get_settings().autobench_port
+    out: dict[str, dict] = {"autobench": {"type": "http", "url": f"http://127.0.0.1:{port}/mcp",
+                                          "headers": {iap.INTERNAL_HEADER: iap._internal_token}}}
+    fin = financier_mcp()
+    if fin:
+        out["financier"] = {"type": "stdio", "command": fin, "args": [], "env": {"VA_AGENT": "autobench"}}
+    return out
+
+
+def _mcp_file() -> Path | None:
+    """Writes the MCP config to a private file for --mcp-config (it holds the internal MCP token)."""
+    servers = mcp_servers()
+    if not servers:
+        return None
+    path = get_settings().db_path.parent / "claude_mcp.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f".{uuid.uuid4().hex[:6]}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump({"mcpServers": servers}, f, indent=2)
+    os.replace(tmp, path)
+    return path
 
 
 def _feed(run: Run, text: str) -> None:
@@ -643,7 +731,16 @@ def handle_line(run: Run, msg: dict) -> None:
         for b in (msg.get("message") or {}).get("content") or []:
             if isinstance(b, dict) and b.get("type") == "tool_result" and b.get("is_error"):
                 _emit(run, {"kind": "tool_error", "id": b.get("tool_use_id"), "text": _result_text(b)})
+    elif t == "rate_limit_event":
+        info = msg.get("rate_limit_info") or {}
+        windows = info.get("unifiedWindows") or {}
+        run.five_hour = claude_accounts.window(windows.get("five_hour")) or run.five_hour
+        run.seven_day = claude_accounts.window(windows.get("seven_day")) or run.seven_day
+        if info.get("status") == "rejected":
+            run.usage_rejected = True
     elif t == "result":
+        if msg.get("is_error") and claude_accounts.LIMIT_TEXT.search(str(msg.get("result") or "")):
+            run.usage_rejected = True
         run.result = {"is_error": bool(msg.get("is_error")), "cost_usd": msg.get("total_cost_usd"),
                       "duration_ms": msg.get("duration_ms"), "turns": msg.get("num_turns"),
                       "denied": [d.get("tool_name") for d in msg.get("permission_denials") or [] if isinstance(d, dict)]}
@@ -668,11 +765,41 @@ def _pump(run: Run) -> None:
             log.exception("claude stream message")
     err = proc.stderr.read()
     code = proc.wait()
+    if run.account:
+        try:
+            claude_accounts.record(run.account, run.five_hour, run.seven_day, run.usage_rejected,
+                                   bool(code) or bool(run.result and run.result.get("is_error")))
+        except Exception:
+            log.exception("claude account usage")
+    if run.state == "running" and run.usage_rejected and _retry(run):
+        return
     if run.state == "running":
         if code != 0 and not run.error:
             run.error = _clip(err.strip() or f"Claude Code exited with code {code}", 500)
         run.state = "error" if run.error else "done"
     bus.publish("claude.run", run.public())
+
+
+def _retry(run: Run) -> bool:
+    """A run refused for usage continues on another account (once per account); False when none is left."""
+    was = run.account
+    # the session exists now (a new or forked one too): continue it rather than starting another
+    args = [run.args[0], "-p", "--resume", run.session_id] if run.session_id else run.args
+    try:
+        env = _launch(run, args)
+    except ClaudeError:
+        return False
+    run.error = None
+    run.result = None
+    _emit(run, {"kind": "notice", "text": f"Account {was} hit its usage limit; continuing on {run.account}."})
+    log.info("claude run %s: account %s refused for usage, retrying on %s", run.id, was, run.account)
+    try:
+        _spawn(run, env)
+    except ClaudeError as e:
+        run.error = str(e)
+        return False
+    bus.publish("claude.run", run.public())
+    return True
 
 
 def stop(ref: str) -> dict:
