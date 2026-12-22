@@ -1,17 +1,18 @@
-"""Which Claude account a run from the Claude page uses (operator, 05/12/26: "let autobench also be able to rotate
-its claude account automatically similar to how VA/Genie does. Have a manual account picker for me to use via the
-UI when the automatic mechanism fails").
+"""Which Claude account an Autobench run uses: the Vral Altos account machinery, not a copy of it (operator, 22/12/26:
+"move Autobench, especially the Autobench agent, onto the same Claude account machinery the rest of Vral Altos uses").
 
-The accounts are the Vral Altos pool: `agent_mesh/state` in the platform database (written by the agent mesh; read
-here, never written). Each account is the host's own Claude login (`tokenRef` null) or an entry of the
-`claude-tokens` secret (a `claude setup-token` subscription token), handed to `claude` as CLAUDE_CODE_OAUTH_TOKEN so
-sessions stay in the same Claude home. Usage seen by Autobench's own runs (`rate_limit_event`) is kept in Autobench's
-state and merged with the mesh's (the newer measurement wins).
+One source of truth: the agent mesh's state document `agent_mesh/state` in the platform database (a `json` field
+holding MeshState: `accounts`, `usage`, `pin`, ...). Autobench reads it for every choice, writes each run's usage into
+`usage` (so `claude_accounts` in Genie, its meters and rotation all count Autobench's work), and its account picker
+sets the same pool-wide `pin` as `claude_account_use` with scope "all". Writes are transactions on the document's
+update time, as FirestoreStateStore (meshes/agent_mesh/lib/src/firestore_state_store.dart) does; every other key of
+the state is kept as read. Tokens come from the shared `claude-tokens` secret (mounted file in the cloud).
 
-Choice, as the mesh's AccountPool does for light work: the manual pin (the UI picker), even over a recorded limit;
-else among accounts not refused and not near a limit, the one whose 5-hour window resets soonest with at least 30%
-headroom left (spend capacity about to reset), else the most headroom; when every account is near a limit, the most
-headroom. A run refused for usage is retried once on each other account.
+The selection rule is a faithful port of AccountPool (meshes/agent_mesh/lib/src/account_pool.dart) — keep the two in
+step. Autobench's runs are agent turns: Workload.light, preferring the account the session last ran on.
+
+Without the pool (AUTOBENCH_CLAUDE_POOL=0: tests, a machine with no platform access) the same MeshState-shaped
+document lives in Autobench's own state, so there is still one code path.
 """
 
 from __future__ import annotations
@@ -22,10 +23,9 @@ import logging
 import re
 import threading
 import time
-from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .. import db
 from ..config import get_settings
@@ -33,19 +33,27 @@ from .events import bus
 
 log = logging.getLogger(__name__)
 
-_KEY = "claude:accounts"  # Autobench's own pin and usage observations
 POOL_DOC = "agent_mesh/state"
+DATABASE = "platform"
+_LOCAL_KEY = "claude:mesh-state"  # the stand-in document without the pool
 SECRET = "claude-tokens"
 OAUTH_TOKEN_PREFIX = "sk-ant-oat"
-NEAR_LIMIT = 0.85
-LIGHT_MIN_HEADROOM = 0.3
+
+# AccountPool's constants (account_pool.dart)
+NEAR_LIMIT = 0.85  # nearLimitAt: of the 7-day window
+SWITCH_AT = 0.96  # switchAt: of the 5-hour window
 RECHECK_AFTER = timedelta(minutes=10)
+EXPIRING_WITHIN = timedelta(hours=1)
+EXPIRING_HEADROOM = 0.5
+LIGHT_MIN_HEADROOM = 0.3
+CURRENT_LOGIN = {"id": "default", "label": "Current Claude login", "tokenRef": None}
+
 LIMIT_TEXT = re.compile(r"usage limit|hit your (\S+ )?limit|limit reached|rate.?limit", re.I)
-HOST = {"id": "host", "label": "This machine's Claude login", "tokenRef": None}
 
 _cache: dict[str, tuple[float, Any]] = {}
 _lock = threading.Lock()
 _state_lock = threading.Lock()  # runs finish on their own threads
+_last: dict[str, str] = {}  # session id -> the account it last ran on (AccountPool.choose's `prefer`)
 
 
 class AccountError(ValueError):
@@ -53,6 +61,18 @@ class AccountError(ValueError):
         super().__init__(message)
         self.status = status
         self.code = code
+
+
+class AllAccountsLimited(AccountError):
+    """Every account is at or past a usage limit (account_pool.dart's AllAccountsLimited)."""
+
+    def __init__(self, earliest_reset: datetime | None, labels: list[str]):
+        when = f"; the earliest resets at {_iso(earliest_reset)}" if earliest_reset else ""
+        msg = f"Every Claude account is at its usage limit{when}."
+        if len(labels) == 1:
+            msg += (f" Only one Claude account ({labels[0]}) is registered, so there is no other account to rotate to.")
+        super().__init__(msg, 429, "limited")
+        self.earliest_reset = earliest_reset
 
 
 def _now() -> datetime:
@@ -66,7 +86,7 @@ def _time(v: Any) -> datetime | None:
         t = datetime.fromisoformat(str(v).replace("Z", "+00:00"))
     except ValueError:
         return None
-    # the mesh writes some times without an offset (Dart's local toIso8601String): those are the host's local time
+    # times written before 13/12/26 have no offset (the Mac's local time)
     return t.astimezone(timezone.utc)
 
 
@@ -74,44 +94,107 @@ def _iso(t: datetime | None) -> str | None:
     return t.astimezone(timezone.utc).isoformat().replace("+00:00", "Z") if t else None
 
 
-def _cached(key: str, ttl: float, load):
-    with _lock:
-        hit = _cache.get(key)
-        if hit and time.time() - hit[0] < ttl:
-            return hit[1]
-    value = load()
-    with _lock:
-        _cache[key] = (time.time(), value)
-    return value
-
-
 def _project() -> str:
-    """The Vral Altos platform project that holds the pool and the `claude-tokens` secret."""
     s = get_settings()
     return (s.autobench_state_project or s.autobench_firebase_project or s.autobench_cloud_sync_project
             or "vral-altos")
 
 
-# ------------------------------------------------------------------------------------------- sources
+def _pooled() -> bool:
+    return bool(get_settings().autobench_claude_pool and _project())
 
 
-def _fetch_pool() -> dict:
-    """The mesh state ({accounts, usage, pin}); {} when off or unreachable."""
-    s = get_settings()
-    if not s.autobench_claude_pool or not _project():
-        return {}
+# ------------------------------------------------------------------------------------------- the store
+
+
+class StoreConflict(RuntimeError):
+    pass
+
+
+def _firestore_load() -> tuple[dict, str | None]:
+    """The mesh state and the document's update time (None: no document yet)."""
     import httpx
 
     from . import gcp
 
+    with httpx.Client(timeout=10) as c:
+        r = c.get(f"{gcp.firestore_base(_project(), DATABASE)}/{POOL_DOC}", headers=gcp.headers(c, _project()))
+    if r.status_code == 404:
+        return {}, None
+    if r.status_code >= 400:
+        raise gcp.GcpError(f"Firestore read of {POOL_DOC} failed ({r.status_code})")
+    body = r.json()
+    raw = (body.get("fields") or {}).get("json")
+    text = gcp.decode(raw) if raw else None
+    return (json.loads(text) if isinstance(text, str) else {}), body.get("updateTime")
+
+
+def _firestore_save(state: dict, update_time: str | None) -> bool:
+    """Writes [state] if the document is still at [update_time]; False when someone else wrote first."""
+    import httpx
+
+    from . import gcp
+
+    write = {"update": {"name": gcp.doc_name(_project(), DATABASE, POOL_DOC),
+                        "fields": {"json": gcp.encode(json.dumps(state)), "updatedAt": gcp.encode(_now())}},
+             "updateMask": {"fieldPaths": ["json", "updatedAt"]},
+             "currentDocument": {"updateTime": update_time} if update_time else {"exists": False}}
+    with httpx.Client(timeout=10) as c:
+        r = c.post(f"{gcp.firestore_base(_project(), DATABASE)}:commit", json={"writes": [write]},
+                   headers=gcp.headers(c, _project()))
+    if r.status_code in (400, 409) and ("FAILED_PRECONDITION" in r.text or "ALREADY_EXISTS" in r.text
+                                         or r.status_code == 409):
+        return False
+    if r.status_code >= 400:
+        raise gcp.GcpError(f"Firestore write of {POOL_DOC} failed ({r.status_code}): {r.text[:200]}")
+    return True
+
+
+def _load() -> tuple[dict, str | None]:
+    if not _pooled():
+        return db.state_get(_LOCAL_KEY) or {}, "local"
+    return _firestore_load()
+
+
+def _save(state: dict, version: str | None) -> bool:
+    if not _pooled():
+        db.state_set(_LOCAL_KEY, state)
+        return True
+    return _firestore_save(state, version)
+
+
+def read() -> dict:
+    """The mesh state, at most a few seconds old; {} when the pool is unreachable (the host login still works)."""
+    with _lock:
+        hit = _cache.get("state")
+        if hit and time.time() - hit[0] < 5:
+            return hit[1]
     try:
-        with httpx.Client(timeout=10) as c:
-            doc = gcp.get_document(c, _project(), "platform", POOL_DOC)
-        raw = gcp.decode(doc["json"]) if doc and "json" in doc else None
-        return json.loads(raw) if isinstance(raw, str) else {}
-    except Exception as e:  # the pool is optional: the host login still works
+        state = _load()[0]
+    except Exception as e:
         log.warning("Claude account pool unavailable: %s", e)
-        return {}
+        state = {}
+    with _lock:
+        _cache["state"] = (time.time(), state)
+    return state
+
+
+def transaction(body: Callable[[dict], Any]) -> Any:
+    """Runs [body] on a fresh copy of the state and writes it back unless someone else wrote first (then again)."""
+    for _ in range(8):
+        try:
+            state, version = _load()
+            result = body(state)
+            saved = _save(state, version)
+        except AccountError:
+            raise
+        except Exception as e:
+            raise AccountError(f"The Vral Altos account state is unreachable: {e}", 503, "unreachable") from e
+        if saved:
+            with _lock:
+                _cache["state"] = (time.time(), state)
+            return result
+    raise StoreConflict("The Claude account state kept changing under this write; try again.")
 
 
 def _fetch_tokens() -> dict:
@@ -125,7 +208,7 @@ def _fetch_tokens() -> dict:
         except (OSError, ValueError) as e:
             log.warning("claude-tokens unavailable at %s: %s", path, e)
             return {}
-    if not s.autobench_claude_pool or not _project():
+    if not _pooled():
         return {}
     import httpx
 
@@ -145,13 +228,17 @@ def _fetch_tokens() -> dict:
         return {}
 
 
-def pool() -> dict:
-    return _cached("pool", 60, _fetch_pool)
-
-
 def token(ref: str) -> str | None:
-    """The subscription token for [ref]; None if missing or not a `claude setup-token` token (API keys refused)."""
-    t = _cached("tokens", 300, _fetch_tokens).get(ref)
+    """The subscription token for [ref]; None if missing or not a `claude setup-token` token (API keys refused).
+    Read again when missing (an account added since, as SecretTokenStore does) and at least every 5 minutes."""
+    with _lock:
+        hit = _cache.get("tokens")
+    tokens = hit[1] if hit and time.time() - hit[0] < 300 else None
+    if tokens is None or ref not in tokens:
+        tokens = _fetch_tokens()
+        with _lock:
+            _cache["tokens"] = (time.time(), tokens)
+    t = tokens.get(ref)
     if not t:
         log.warning("claude-tokens has no entry %r", ref)
         return None
@@ -166,32 +253,23 @@ def refresh() -> None:
         _cache.clear()
 
 
-# ------------------------------------------------------------------------------------------- state
+# ------------------------------------------------------------------------------------------- AccountPool
 
 
-def _local() -> dict:
-    return db.state_get(_KEY) or {"usage": {}, "pin": None}
-
-
-def accounts() -> list[dict]:
-    """The pool's accounts; with no pool, the one account this server is configured for."""
-    listed = [a for a in pool().get("accounts") or [] if isinstance(a, dict) and a.get("id")]
-    if listed:
-        return listed
-    ref = get_settings().autobench_claude_token_ref
-    return [{"id": ref, "label": ref, "tokenRef": ref}] if ref else [HOST]
+def accounts(s: dict) -> list[dict]:
+    """The registered accounts with a token; none: the login Claude Code already has (AccountPool.accounts)."""
+    listed = [a for a in s.get("accounts") or [] if isinstance(a, dict) and a.get("id") and a.get("tokenRef")]
+    return listed or [CURRENT_LOGIN]
 
 
 def _usable(a: dict) -> bool:
-    """A host-login account needs this machine's own login: not on a server signed in by token only."""
+    """The current login needs this machine's own login: not on a server signed in by token only."""
     return bool(a.get("tokenRef")) or not get_settings().autobench_claude_token_ref
 
 
-def usage(account_id: str) -> dict | None:
-    mesh = (pool().get("usage") or {}).get(account_id)
-    mine = _local()["usage"].get(account_id)
-    have = [u for u in (mesh, mine) if isinstance(u, dict)]
-    return max(have, key=lambda u: _time(u.get("updatedAt")) or datetime.min.replace(tzinfo=timezone.utc)) if have else None
+def _usage(s: dict, account_id: str) -> dict | None:
+    u = (s.get("usage") or {}).get(account_id)
+    return u if isinstance(u, dict) else None
 
 
 def _window(u: dict | None, name: str) -> dict | None:
@@ -199,93 +277,137 @@ def _window(u: dict | None, name: str) -> dict | None:
     return w if isinstance(w, dict) else None
 
 
-def _left(w: dict | None, now: datetime) -> float:
-    if not w:
-        return 1.0
-    r = _time(w.get("resetsAt"))
-    if r and now >= r:
-        return 1.0
-    return min(max(1 - float(w.get("utilization") or 0), 0.0), 1.0)
+def _ahead(t: datetime | None, now: datetime) -> bool:
+    return t is not None and now < t
 
 
-def headroom(account_id: str, now: datetime) -> float:
-    u = usage(account_id)
-    five, seven = _left(_window(u, "fiveHour"), now), _left(_window(u, "sevenDay"), now)
-    return min(five, seven * 2)
+def is_available(s: dict, account_id: str, now: datetime) -> bool:
+    u = _usage(s, account_id)
+    until = _time((u or {}).get("limitedUntil"))
+    if not _ahead(until, now):
+        return True
+    updated = _time(u.get("updatedAt"))
+    return updated is None or now >= updated + RECHECK_AFTER
+
+
+def switch_due(w: dict | None, now: datetime) -> bool:
+    if not w or (_time(w.get("resetsAt")) and not _ahead(_time(w.get("resetsAt")), now)):
+        return False
+    return w.get("status") == "rejected" or float(w.get("utilization") or 0) >= SWITCH_AT
 
 
 def _near(w: dict | None, now: datetime) -> bool:
-    if not w:
-        return False
-    r = _time(w.get("resetsAt"))
-    if r and now >= r:
+    if not w or (_time(w.get("resetsAt")) and not _ahead(_time(w.get("resetsAt")), now)):
         return False
     return w.get("status", "allowed") != "allowed" or float(w.get("utilization") or 0) >= NEAR_LIMIT
 
 
-def near_limit(account_id: str, now: datetime) -> bool:
-    u = usage(account_id)
-    return _near(_window(u, "fiveHour"), now) or _near(_window(u, "sevenDay"), now)
+def is_near_limit(s: dict, account_id: str, now: datetime) -> bool:
+    u = _usage(s, account_id)
+    return bool(u) and (switch_due(_window(u, "fiveHour"), now) or _near(_window(u, "sevenDay"), now))
 
 
-def limited_until(account_id: str, now: datetime) -> datetime | None:
-    until = _time((usage(account_id) or {}).get("limitedUntil"))
-    return until if until and now < until else None
+def has_room(s: dict, now: datetime) -> bool:
+    return any(not _ahead(_time((_usage(s, a["id"]) or {}).get("limitedUntil")), now)
+               and not is_near_limit(s, a["id"], now) for a in accounts(s) if _usable(a))
 
 
-def available(account_id: str, now: datetime) -> bool:
-    """Not refused for usage, or refused long enough ago that it is worth asking again."""
-    u = usage(account_id)
-    if not limited_until(account_id, now):
-        return True
-    updated = _time((u or {}).get("updatedAt"))
-    return updated is None or now >= updated + RECHECK_AFTER
+def used(w: dict, now: datetime) -> float:
+    r = _time(w.get("resetsAt"))
+    if r and not _ahead(r, now):
+        return 0.0
+    u = float(w.get("utilization") or 0)
+    return 1.0 if w.get("status") == "rejected" and u < 1 else u
 
 
-def _reset_in(account_id: str, now: datetime) -> float:
-    r = _time((_window(usage(account_id), "fiveHour") or {}).get("resetsAt"))
-    return (r - now).total_seconds() if r and now < r else 0.0
+def _left(w: dict | None, now: datetime) -> float:
+    return 1.0 if not w else min(max(1 - used(w, now), 0.0), 1.0)
 
 
-def pin() -> dict | None:
-    p = _local().get("pin")
+def _hours_to_reset(w: dict | None, now: datetime) -> float:
+    r = _time((w or {}).get("resetsAt"))
+    return (r - now).total_seconds() // 60 / 60 if _ahead(r, now) else 0.0
+
+
+def headroom(s: dict, account_id: str, now: datetime) -> float:
+    u = _usage(s, account_id)
+    five, seven = _left(_window(u, "fiveHour"), now), _left(_window(u, "sevenDay"), now)
+    return five if five < seven * 2 else seven * 2
+
+
+def pin_for(s: dict, now: datetime) -> dict | None:
+    p = s.get("pin")
     if not isinstance(p, dict):
         return None
     until = _time(p.get("until"))
-    if until and _now() >= until:
+    if until and not _ahead(until, now):
         return None
-    return p if any(a["id"] == p.get("accountId") for a in accounts()) else None
+    return p if any(a["id"] == p.get("accountId") for a in accounts(s)) else None
 
 
-def choose(exclude: set[str] = frozenset()) -> dict:
-    """The account for the next run (see the module doc). AccountError when none can run."""
-    now = _now()
-    # the manual pick wins even over a recorded limit: it is how the operator overrides a stale or wrong choice
-    p = pin()
-    pinned = next((a for a in accounts() if p and a["id"] == p.get("accountId") and a["id"] not in exclude
-                   and _usable(a)), None)
-    if pinned:
-        return pinned
-    ok = [a for a in accounts() if a["id"] not in exclude and _usable(a) and available(a["id"], now)]
+def earliest_reset(s: dict, now: datetime) -> datetime | None:
+    times = sorted(t for a in accounts(s) if _ahead(t := _time((_usage(s, a["id"]) or {}).get("limitedUntil")), now))
+    return times[0] if times else None
+
+
+def _expiring(s: dict, now: datetime, among: list[dict]) -> dict | None:
+    out = []
+    for a in among:
+        r = _time((_window(_usage(s, a["id"]), "fiveHour") or {}).get("resetsAt"))
+        if _ahead(r, now) and r - now <= EXPIRING_WITHIN and headroom(s, a["id"], now) >= EXPIRING_HEADROOM:
+            out.append(a)
+    out.sort(key=lambda a: _hours_to_reset(_window(_usage(s, a["id"]), "fiveHour"), now))
+    return out[0] if out else None
+
+
+def choose_in(s: dict, now: datetime, exclude: set[str] = frozenset(), prefer: str | None = None,
+              heavy: bool = False) -> dict:
+    """AccountPool.choose: the pin while it can run and its 5-hour window is under SWITCH_AT; else among accounts not
+    near a limit, [prefer] (prompt cache) unless another's capacity is about to go unused; for light work the
+    soonest reset with LIGHT_MIN_HEADROOM, else the most headroom; when every account is near a limit, the most
+    headroom. AllAccountsLimited when none is available."""
+    ok = [a for a in accounts(s) if a["id"] not in exclude and _usable(a) and is_available(s, a["id"], now)]
     if not ok:
-        resets = [t for a in accounts() if (t := limited_until(a["id"], now))]
-        when = f" The first resets at {_iso(min(resets))}." if resets else ""
-        raise AccountError(f"Every Claude account is at its usage limit.{when} Pick an account on the Claude page "
-                           "to try one anyway.", 429, "limited")
-    def most_room(a: dict) -> tuple:
-        return (-headroom(a["id"], now), _reset_in(a["id"], now))
+        raise AllAccountsLimited(earliest_reset(s, now), [a.get("label") or a["id"] for a in accounts(s)])
+    p = pin_for(s, now)
+    pinned = next((a for a in ok if p and a["id"] == p.get("accountId")), None)
+    if pinned and not switch_due(_window(_usage(s, pinned["id"]), "fiveHour"), now):
+        return pinned
 
-    fresh = [a for a in ok if not near_limit(a["id"], now)]
+    def room(a: dict) -> float:
+        return headroom(s, a["id"], now)
+
+    def reset_in(a: dict) -> float:
+        return _hours_to_reset(_window(_usage(s, a["id"]), "fiveHour"), now)
+
+    def most_room(a: dict) -> tuple:
+        return (-room(a), reset_in(a))
+
+    fresh = [a for a in ok if not is_near_limit(s, a["id"], now)]
     if not fresh:
         return min(ok, key=most_room)
-    soon = [a for a in fresh if headroom(a["id"], now) >= LIGHT_MIN_HEADROOM]
-    if soon:
-        return min(soon, key=lambda a: (_reset_in(a["id"], now) or float("inf"), *most_room(a)))
+    kept = next((a for a in fresh if a["id"] == prefer), None)
+    if kept:
+        soonest = _expiring(s, now, fresh)
+        if soonest is None or soonest["id"] == kept["id"] or reset_in(kept) <= reset_in(soonest):
+            return kept
+        return soonest
+    if not heavy:
+        soon = [a for a in fresh if room(a) >= LIGHT_MIN_HEADROOM]
+        if soon:
+            return min(soon, key=lambda a: (reset_in(a), *most_room(a)))
     return min(fresh, key=most_room)
 
 
+def choose(exclude: set[str] = frozenset(), session: str | None = None, fresh: bool = False) -> dict:
+    """The account for the next run of [session]. [fresh]: read the state now rather than within seconds."""
+    if fresh:
+        refresh()
+    return choose_in(read(), _now(), set(exclude), prefer=_last.get(session) if session else None)
+
+
 def env_for(account: dict) -> dict[str, str]:
-    """What `claude` needs to run as [account]: its token, or nothing (the host login)."""
+    """What `claude` needs to run as [account]: its token, or nothing (the current login)."""
     ref = account.get("tokenRef")
     if not ref:
         return {}
@@ -299,7 +421,7 @@ def env_for(account: dict) -> dict[str, str]:
 
 
 def window(raw: Any) -> dict | None:
-    """A `rate_limit_event` window as the mesh stores it."""
+    """A `rate_limit_event` window as the mesh stores it (UsageWindow)."""
     if not isinstance(raw, dict):
         return None
     u = float(raw.get("utilization") or 0)
@@ -311,95 +433,128 @@ def window(raw: Any) -> dict | None:
             "status": str(raw.get("status") or "allowed")}
 
 
-def record(account_id: str, five: dict | None, seven: dict | None, rejected: bool, failed: bool) -> None:
-    """Keeps what a run on [account_id] showed: its windows, and whether it was refused for usage."""
-    with _state_lock:
-        _record(account_id, five, seven, rejected, failed)
-    bus.publish("claude.accounts", {"account": account_id})
+def newer(recorded: dict | None, reported: dict | None) -> dict | None:
+    """AccountPool.newer: the fresher of two readings of one window."""
+    if reported is None:
+        return recorded
+    if recorded is None:
+        return reported
+    a, b = _time(recorded.get("resetsAt")), _time(reported.get("resetsAt"))
+    if a and b and a != b:
+        return reported if b > a else recorded
+    if a is None or b is None:
+        return reported
+    return {"utilization": max(float(reported.get("utilization") or 0), float(recorded.get("utilization") or 0)),
+            "resetsAt": _iso(b), "status": reported.get("status") or "allowed"}
 
 
-def _record(account_id: str, five: dict | None, seven: dict | None, rejected: bool, failed: bool) -> None:
-    now = _now()
-    prev = usage(account_id) or {}
-    five = five or _window(prev, "fiveHour")
-    seven = seven or _window(prev, "sevenDay")
-    until = limited_until(account_id, now)
-    if not rejected and not failed:
+def record_in(s: dict, account_id: str, five: dict | None, seven: dict | None, rejected: bool, failed: bool,
+              cancelled: bool, now: datetime) -> None:
+    """AccountPool.record: keeps what a run on [account_id] showed."""
+    prev = _usage(s, account_id) or {}
+    five = newer(_window(prev, "fiveHour"), five)
+    seven = newer(_window(prev, "sevenDay"), seven)
+    until = _time(prev.get("limitedUntil"))
+    if until and not _ahead(until, now):
+        until = None
+    if not rejected and not failed and not cancelled:
         until = None
     if rejected:
         resets = sorted(t for w in (five, seven) if w and w.get("status") == "rejected" and (t := _time(w.get("resetsAt"))))
         until = resets[-1] if resets else _time((five or {}).get("resetsAt")) or now + timedelta(hours=1)
-    state = _local()
-    state.setdefault("usage", {})[account_id] = {
+    s.setdefault("usage", {})[account_id] = {
         "accountId": account_id, "fiveHour": five, "sevenDay": seven, "limitedUntil": _iso(until),
         "updatedAt": _iso(now)}
-    db.state_set(_KEY, state)
+
+
+def record(account_id: str, five: dict | None, seven: dict | None, rejected: bool, failed: bool,
+           cancelled: bool = False, session: str | None = None) -> None:
+    """Writes a run's usage into the shared state, so Genie's meters and every rotation see it."""
+    if session and not rejected:
+        _last[session] = account_id
+    if not five and not seven and not rejected and (failed or cancelled):
+        return  # nothing learned: the run never reached Claude, or was stopped
+    with _state_lock:
+        transaction(lambda s: record_in(s, account_id, five, seven, rejected, failed, cancelled, _now()))
+    bus.publish("claude.accounts", {"account": account_id})
 
 
 # ------------------------------------------------------------------------------------------- picker
 
 
 def status(current: str | None = None) -> dict:
+    """As AccountControl.status, plus what the picker needs."""
+    s = read()
     now = _now()
-    p = pin()
-    mesh_pin = pool().get("pin") if isinstance(pool().get("pin"), dict) else None
+    p = pin_for(s, now)
     try:
-        nxt = choose()["id"]
-    except AccountError as e:
-        nxt = None
-        blocked = str(e)
-    else:
+        nxt = choose_in(s, now)["id"]
         blocked = None
+    except AccountError as e:
+        nxt, blocked = None, str(e)
 
     def win(w: dict | None) -> dict | None:
-        return None if not w else {"used": round(float(w.get("utilization") or 0) * 100), "resetsAt": w.get("resetsAt"),
+        return None if not w else {"used": round(used(w, now) * 100), "resetsAt": w.get("resetsAt"),
                                    "status": w.get("status")}
 
-    return {
-        "pool": bool(pool().get("accounts")),
-        "accounts": [{
+    def acct(a: dict) -> dict:
+        u = _usage(s, a["id"])
+        until = _time((u or {}).get("limitedUntil"))
+        return {
             "id": a["id"], "label": a.get("label") or a["id"],
             "credentials": "stored token" if a.get("tokenRef") else "host login",
-            "usable": _usable(a), "canRun": _usable(a) and available(a["id"], now),
-            "nearLimit": near_limit(a["id"], now), "headroom": round(headroom(a["id"], now) * 100),
-            "limitedUntil": _iso(limited_until(a["id"], now)),
-            "fiveHour": win(_window(usage(a["id"]), "fiveHour")), "sevenDay": win(_window(usage(a["id"]), "sevenDay")),
-            "measuredAt": (usage(a["id"]) or {}).get("updatedAt"),
+            "usable": _usable(a), "canRun": _usable(a) and is_available(s, a["id"], now),
+            "nearLimit": is_near_limit(s, a["id"], now), "headroom": round(max(0, min(1, headroom(s, a["id"], now))) * 100),
+            "limitedUntil": _iso(until) if _ahead(until, now) else None,
+            "fiveHour": win(_window(u, "fiveHour")), "sevenDay": win(_window(u, "sevenDay")),
+            "measuredAt": (u or {}).get("updatedAt"),
             **({"current": True} if a["id"] == current else {}),
-        } for a in accounts()],
+        }
+
+    return {
+        "pool": bool(s.get("accounts")),
+        "shared": _pooled(),
+        "accounts": [acct(a) for a in accounts(s)],
         "mode": "pinned" if p else "auto",
         "pin": p,
-        "meshPin": mesh_pin.get("accountId") if mesh_pin else None,
         "next": nxt,
         "blocked": blocked,
+        "earliestReset": _iso(earliest_reset(s, now)),
     }
 
 
 def use(who: str, hours: float | None = None, by: str = "user", reason: str | None = None) -> dict:
-    """Pins [who] (an account's id or label; `auto` clears the pin) for [hours] or until changed."""
+    """AccountControl.use with scope "all": pins [who] (an id or label; `auto` clears the pin; `next` = the best other
+    account) for all Vral Altos work, for [hours] or until changed."""
     q = (who or "").strip().lower()
-    with _state_lock:
-        state = _pinned(q, who, hours, by, reason)
-    bus.publish("claude.accounts", {"pin": state["pin"]})
-    return status()
-
-
-def _pinned(q: str, who: str, hours: float | None, by: str, reason: str | None) -> dict:
-    state = _local()
-    if q in ("", "auto"):
-        state["pin"] = None
-    else:
-        match = [a for a in accounts() if a["id"].lower() == q] or \
-                [a for a in accounts() if str(a.get("label") or "").lower() == q]
+    if hours is not None and not 0 < hours <= 192:
+        raise AccountError("hours must be between 0 and 192")
+    s = read()
+    now = _now()
+    account = None
+    if q in ("next", "other"):
+        cur = (pin_for(s, now) or {}).get("accountId")
+        try:
+            account = choose_in(s, now, exclude={cur} if cur else set(), heavy=True)
+        except AllAccountsLimited as e:
+            raise AccountError(f"No other account can run now: {e}") from e
+    elif q not in ("", "auto"):
+        match = [a for a in accounts(s) if a["id"].lower() == q] or \
+                [a for a in accounts(s) if str(a.get("label") or "").lower() == q]
         if len(match) != 1:
             raise AccountError(f'No single account matches "{who}". Accounts: '
-                               + ", ".join(f"{a['id']} ({a.get('label') or a['id']})" for a in accounts()))
-        if not _usable(match[0]):
-            raise AccountError(f"{match[0]['id']} is this machine's own login, which this server does not have.")
-        if hours is not None and not 0 < hours <= 192:
-            raise AccountError("hours must be between 0 and 192")
-        now = _now()
-        state["pin"] = {"accountId": match[0]["id"], "until": _iso(now + timedelta(hours=hours)) if hours else None,
-                        "setBy": by, "reason": reason, "setAt": _iso(now)}
-    db.state_set(_KEY, state)
-    return state
+                               + ", ".join(f"{a['id']} ({a.get('label') or a['id']})" for a in accounts(s)))
+        account = match[0]
+        if not _usable(account):
+            raise AccountError(f"{account['id']} is this machine's own login, which this server does not have.")
+    pin = None if account is None else {
+        "accountId": account["id"], **({"until": _iso(now + timedelta(minutes=round(hours * 60)))} if hours else {}),
+        "setBy": by, **({"reason": reason} if reason else {}), "setAt": _iso(now)}
+
+    def put(st: dict) -> None:
+        st["pin"] = pin
+
+    with _state_lock:
+        transaction(put)
+    bus.publish("claude.accounts", {"pin": pin})
+    return status()

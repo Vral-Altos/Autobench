@@ -1176,8 +1176,8 @@ def update_system_prompt(
 
 @tool()
 def claude_accounts_status() -> Any:
-    """The Claude accounts Autobench's Claude runs rotate over: usage (5-hour and 7-day windows), headroom, which
-    can run, the manual pick if any, and which account the next message runs on. Use it when the user asks about
+    """The Vral Altos Claude accounts (the same pool, usage and pin as Genie's claude_accounts): usage (5-hour and
+    7-day windows), headroom, which can run, the pin if any, and which account the next message runs on. Use it when the user asks about
     accounts or usage limits, or before claude_account_use."""
     return claude_accounts.status()
 
@@ -1188,8 +1188,9 @@ def claude_account_use(
     hours: Annotated[float | None, Field(gt=0, le=192, description="How long the pick holds; omit: until changed")] = None,
     reason: Annotated[str | None, Field(description="One line on why; shown to the user")] = None,
 ) -> Any:
-    """Pin the Claude account Autobench runs on, or return to automatic rotation ("auto"). Only when the user asks
-    to switch, rotate or pin an account. Applies from the next message (a running reply keeps its account)."""
+    """Pin the Claude account for all Vral Altos work (Autobench included; as Genie's claude_account_use with scope
+    "all"), "next" for the best other account, or return to automatic rotation ("auto"). Only when the user asks to
+    switch, rotate or pin an account. Applies from the next message (a running reply keeps its account)."""
     return claude_accounts.use(account, hours, by=AUTHOR, reason=reason)
 
 

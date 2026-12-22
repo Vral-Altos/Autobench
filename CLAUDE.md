@@ -103,12 +103,15 @@ app/                Dart web UI compiled to JS with dart2js (only dependency: pa
   keys are refused). IAP admits only the owner and `iap.py` verifies its header; the in-container MCP uses a
   per-process token. Credentials: `tool/set_autobench_credentials.sh` → Secret Manager `autobench-credentials`.
   One-off state copy: `AUTOBENCH_STATE_PROJECT=vral-altos autobench state-upload --from <db> --yes`.
-- **Claude accounts** (`services/claude_accounts.py`): runs from the Claude page rotate over the Vral Altos account
-  pool (platform `agent_mesh/state`, read-only here; tokens from Secret Manager `claude-tokens` on the Mac, the mounted
-  file in the cloud, passed as CLAUDE_CODE_OAUTH_TOKEN so sessions stay in one Claude home). Choice mirrors the mesh's
-  AccountPool for light work; the UI picker (Claude page, "Claude account") or MCP `claude_account_use` pins one, even
-  over a recorded limit. A run refused for usage (`rate_limit_event` rejected / limit text) continues on the next
-  account (`--resume`). Usage Autobench sees is kept in its state (`claude:accounts`) and merged with the mesh's.
+- **Claude accounts** (`services/claude_accounts.py`): the Vral Altos account machinery, one source of truth (22/12/26).
+  Reads and writes the mesh state (platform `agent_mesh/state`, transactions on its update time, other keys kept):
+  each run's usage goes into `usage` (Genie's `claude_accounts` and its meters count it), the UI picker / MCP
+  `claude_account_use` set the pool-wide `pin` (= `claude_account_use` scope "all"). The choice is a faithful port of
+  meshes/agent_mesh/lib/src/account_pool.dart (light work, `prefer` = the session's last account) — keep them in step.
+  Tokens: Secret Manager `claude-tokens` on the Mac, the mounted file in the cloud, as CLAUDE_CODE_OAUTH_TOKEN. A run
+  refused for usage continues on the next account (`--resume`); when every account is at its limit the run waits
+  (`waiting_until`) and starts/resumes at the first reset, never fails. Runs use the VA model defaults (Opus 5.6
+  medium, `--fallback-model claude-sonnet-5-6` at high). `AUTOBENCH_CLAUDE_POOL=0` keeps the same document locally.
   Every run gets `--mcp-config` with Autobench's MCP and, when found, the Financier MCP (`AUTOBENCH_FINANCIER_MCP`;
   its changes stay approval-gated, actor `agent:autobench`). Tests turn the pool off (`AUTOBENCH_CLAUDE_POOL=0`).
 - Config via `.env` at the repo root (see `.env.example`). Never commit `.env`.

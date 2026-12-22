@@ -80,7 +80,7 @@ def server(tmp_path_factory):
     env = {**os.environ, "AUTOBENCH_BAR_PROVIDER": "fake", "ALPACA_API_KEY_ID": "", "ALPACA_API_SECRET_KEY": "",
            "AUTOBENCH_BACKGROUND": "1", "AUTOBENCH_BROKER": "sim", "AUTOBENCH_DB_PATH": str(tmp_path_factory.mktemp("ui") / "ui.db"),
            "AUTOBENCH_FINANCIER_DIR": str(fin), "AUTOBENCH_FIREBASE_PROJECT": "autobench-e2e-none",
-           "AUTOBENCH_CLOUD_SYNC_PROJECT": "",
+           "AUTOBENCH_CLOUD_SYNC_PROJECT": "", "AUTOBENCH_CLAUDE_POOL": "0",
            **_fake_claude(tmp_path_factory.mktemp("claude"))}
     log = open(tmp_path_factory.mktemp("ui-log") / "server.log", "w")
     proc = subprocess.Popen([sys.executable, "-m", "autobench", "serve", "--port", str(port)], env=env,
@@ -989,6 +989,23 @@ def test_claude_page_chats_with_a_session(page, server):
     # once done, the thread is the saved transcript: the new turn is there once
     page.wait_for_function("document.querySelectorAll('.cc-msg.user').length === 2")
     assert page.locator(".cc-msg.bot:has-text('You said: hello from the app')").count() == 1
+
+
+def test_claude_account_picker_pins_and_returns_to_rotation(page, server):
+    page.click("a.page-tab:has-text('Claude')")
+    page.wait_for_selector(".cc-account:has-text('Auto')")
+    page.click(".cc-account")
+    page.wait_for_selector(".menu-header:has-text('Claude account')")
+    assert "Vral Altos pool" in page.inner_text(".menu-items")
+    page.click(".menu-item:not(:has-text('Automatic')):has-text('Current Claude login')")
+    page.wait_for_selector(".toast:has-text('All Vral Altos work runs on Current Claude login')")
+    page.wait_for_selector(".cc-account:has-text('Pinned · Current Claude login')")
+    st = httpx.get(f"{server}/api/claude/accounts", headers={"X-Autobench": "1"}).json()
+    assert st["mode"] == "pinned" and st["pin"]["accountId"] == "default"
+    page.click(".cc-account")
+    page.click(".menu-item:has-text('Automatic')")
+    page.wait_for_selector(".cc-account:has-text('Auto')")
+    assert httpx.get(f"{server}/api/claude/accounts", headers={"X-Autobench": "1"}).json()["mode"] == "auto"
 
 
 def test_quick_chat_from_any_page_sends_the_view(page, server):

@@ -47,7 +47,7 @@ class ClaudePage {
     _accountBtn = h('button.btn.small.cc-account', 'Account', {
       'type': 'button',
       'aria-label': 'Claude account',
-      'data-tip': 'Claude account: automatic rotation, or pick one when it fails',
+      'data-tip': 'Claude account: Vral Altos rotation, or pin one (for all Vral Altos work)',
     }, {'click': (_) => _accountMenu()}) as HTMLButtonElement;
     _search = h('input.input.cc-search', null, {'type': 'search', 'placeholder': 'Search sessions', 'aria-label': 'Search sessions'},
         {'input': (_) => _renderList()}) as HTMLInputElement;
@@ -172,8 +172,8 @@ class ClaudePage {
     _accountBtn.classList.toggle('danger', err != null && next == null);
     _accountBtn.setAttribute('data-tip', err ??
         (pinned
-            ? 'Pinned by ${_accounts['pin']['setBy'].s ?? 'you'}; choose Automatic to rotate again'
-            : 'Rotating automatically; the next message runs on ${_accountLabel(next)}'));
+            ? 'Pinned for all Vral Altos work by ${_accounts['pin']['setBy'].s ?? 'you'}; choose Automatic to rotate again'
+            : 'Rotating with Vral Altos (emptier account that resets sooner); the next message runs on ${_accountLabel(next)}'));
   }
 
   static String _when(String iso) {
@@ -201,7 +201,7 @@ class ClaudePage {
     showMenu([
       const MenuItem.header('Claude account'),
       MenuItem('Automatic', iconName: 'refresh', checked: pin == null,
-          hint: next == null ? 'No account can run now' : 'Rotates over the pool; next: ${_accountLabel(next)}',
+          hint: next == null ? 'No account can run now' : 'Rotates over the Vral Altos pool; next: ${_accountLabel(next)}',
           onSelect: () => _pick('auto')),
       const MenuItem.divider(),
       for (final a in _accounts['accounts'].list)
@@ -219,7 +219,7 @@ class ClaudePage {
     try {
       _accounts = await request('/api/claude/accounts', method: 'PUT', body: {'account': id});
       _renderAccount();
-      toast(id == 'auto' ? 'Autobench chooses the account again.' : 'Messages run on ${_accountLabel(id)} until you change it.',
+      toast(id == 'auto' ? 'Vral Altos chooses the account again.' : 'All Vral Altos work runs on ${_accountLabel(id)} until you change it.',
           title: 'Claude account', ms: 3000);
     } on ApiError catch (e) {
       toast(e.message, kind: 'error', title: 'Claude account');

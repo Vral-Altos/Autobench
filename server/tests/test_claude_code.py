@@ -355,22 +355,47 @@ def test_cloud_account_token_and_home_reach_claude_but_secrets_do_not(tmp_path, 
     assert "CLAUDE_CODE_OAUTH_TOKEN" not in claude_code._env()
 
 
-# --- account rotation (claude_accounts) ------------------------------------------------------------------------
+# --- account rotation: the Vral Altos account machinery (claude_accounts) ----------------------------------------
+
+
+class FakeMeshDoc:
+    """The platform `agent_mesh/state` document: versioned, so writes are transactions as in FirestoreStateStore."""
+
+    def __init__(self, state):
+        self.state, self.version, self.conflicts = state, 1, 0
+
+    def load(self):
+        return json.loads(json.dumps(self.state)), str(self.version)
+
+    def save(self, state, version):
+        if self.conflicts:  # another writer got there first
+            self.conflicts -= 1
+            self.version += 1
+            return False
+        if version != str(self.version):
+            return False
+        self.state, self.version = state, self.version + 1
+        return True
 
 
 @pytest.fixture
 def pool(monkeypatch):
     from autobench.services import claude_accounts
 
-    state = {"accounts": [{"id": "mac", "label": "OBSiD", "tokenRef": None},
-                          {"id": "pers", "label": "SiD", "tokenRef": "account-pers"},
-                          {"id": "work", "label": "Work", "tokenRef": "account-work"}],
-             "usage": {}, "pin": {"accountId": "mac"}}
-    tokens = {"account-pers": "sk-ant-oat01-pers", "account-work": "sk-ant-oat01-work"}
-    monkeypatch.setattr(claude_accounts, "_fetch_pool", lambda: state)
+    doc = FakeMeshDoc({"accounts": [{"id": "mac", "label": "OBSiD", "tokenRef": "account-mac"},
+                                    {"id": "pers", "label": "SiD", "tokenRef": "account-pers"},
+                                    {"id": "work", "label": "Work", "tokenRef": "account-work"},
+                                    {"id": "old", "label": "Old host login", "tokenRef": None}],
+                       "usage": {}, "pin": None, "sessions": [{"id": "s1", "keep": "me"}]})
+    tokens = {"account-mac": "sk-ant-oat01-mac", "account-pers": "sk-ant-oat01-pers", "account-work": "sk-ant-oat01-work"}
+    monkeypatch.setattr(claude_accounts, "_pooled", lambda: True)
+    monkeypatch.setattr(claude_accounts, "_firestore_load", doc.load)
+    monkeypatch.setattr(claude_accounts, "_firestore_save", doc.save)
     monkeypatch.setattr(claude_accounts, "_fetch_tokens", lambda: tokens)
+    monkeypatch.setattr(claude_code, "WAIT_POLL", 0.05)
     claude_accounts.refresh()
-    return {"state": state, "tokens": tokens}
+    claude_accounts._last.clear()
+    return {"doc": doc, "state": doc.state, "tokens": tokens}
 
 
 def _usage(five, resets_in_h=2.0, status="allowed", seven=0.1):
@@ -383,26 +408,75 @@ def _usage(five, resets_in_h=2.0, status="allowed", seven=0.1):
             "limitedUntil": None, "updatedAt": iso(now)}
 
 
-def test_rotation_spends_the_window_that_resets_soonest_and_avoids_accounts_near_a_limit(pool):
+def _limited(u, minutes_ago=0):
+    from datetime import datetime, timedelta, timezone
+
+    u["fiveHour"]["status"] = "rejected"
+    u["fiveHour"]["utilization"] = 1.0
+    u["limitedUntil"] = u["fiveHour"]["resetsAt"]
+    u["updatedAt"] = (datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)).isoformat().replace("+00:00", "Z")
+    return u
+
+
+def test_rotation_is_the_mesh_rule_and_honours_the_mesh_pin(pool):
     from autobench.services import claude_accounts as ca
 
-    u = pool["state"]["usage"]
-    u["mac"] = _usage(0.9)  # near its limit
+    u = pool["doc"].state["usage"]
+    assert [a["id"] for a in ca.accounts(pool["doc"].state)] == ["mac", "pers", "work"], "token-less entries are ignored"
+    u["mac"] = _usage(0.97)  # at switchAt of its 5-hour window
     u["pers"] = _usage(0.5, resets_in_h=0.5)  # resets soon with room left: spend it
     u["work"] = _usage(0.1, resets_in_h=4)
-    assert ca.choose()["id"] == "pers", "the mesh's own pin is not Autobench's: only the UI pick pins"
+    ca.refresh()
+    assert ca.choose()["id"] == "pers"
     u["pers"] = _usage(0.8, resets_in_h=0.5)  # under 30% left: the most headroom instead
+    ca.refresh()
     assert ca.choose()["id"] == "work"
-    u["work"] = _usage(0.95)
-    u["pers"] = _usage(0.9)
-    assert ca.choose()["id"] == "mac", "every account near a limit: the most headroom"
+    u["mac"] = _usage(0.9)  # near, not at switchAt: the 5-hour window is only left at 96%
+    u["work"] = _usage(0.95, seven=0.9)  # its 7-day window is near
+    u["pers"] = _usage(0.92, seven=0.9)
+    ca.refresh()
+    assert ca.choose()["id"] == "mac"
+    # the operator's pool-wide pin (claude_account_use scope all) holds, until its 5-hour window reaches switchAt
+    pool["doc"].state["pin"] = {"accountId": "work", "setBy": "operator", "setAt": "2026-12-22T00:00:00Z"}
+    ca.refresh()
+    assert ca.choose()["id"] == "work"
+    u["work"] = _usage(0.97)
+    ca.refresh()
+    assert ca.choose()["id"] == "mac"
+    # a session stays on the account it last ran on (prompt cache) while that is fresh
+    pool["doc"].state["pin"] = None
+    u.update(mac=_usage(0.2, resets_in_h=3), pers=_usage(0.2, resets_in_h=2), work=_usage(0.2, resets_in_h=4))
+    ca.refresh()
+    ca._last["sess"] = "work"
+    assert ca.choose()["id"] == "pers" and ca.choose(session="sess")["id"] == "work"
+
+
+def test_runs_use_the_vral_altos_model_defaults(claude, client, pool):
+    client.post(f"/api/claude/sessions/{SID}/messages", json={"text": "hi"}, headers=H)
+    assert _wait(lambda: not claude_code.runs.active())
+    a = [c for c in _calls(claude) if "-p" in c["args"]][-1]["args"]
+    assert a[a.index("--model") + 1] == "claude-opus-5-6"
+    assert a[a.index("--fallback-model") + 1] == "claude-sonnet-5-6"
+    settings = json.loads(a[a.index("--settings") + 1])
+    assert settings == {"effortLevel": "medium", "modelSettings": {"claude-opus-5-6": {"effortLevel": "medium"},
+                                                                   "claude-sonnet-5-6": {"effortLevel": "high"}}}
+
+
+def test_a_run_writes_its_usage_into_the_shared_state(claude, client, pool):
+    doc = pool["doc"]
+    r = client.post(f"/api/claude/sessions/{SID}/messages", json={"text": "hello"}, headers=H).json()
+    assert _wait(lambda: claude_code.runs.get(r["run_id"]).state != "running")
+    # the fake reports no windows on success: a run that went through clears nothing it did not see
+    assert doc.state["usage"][r["account"]]["limitedUntil"] is None
+    assert doc.state["sessions"] == [{"id": "s1", "keep": "me"}], "the rest of the mesh state is kept"
 
 
 def test_a_run_refused_for_usage_continues_on_another_account(claude, client, pool):
     from autobench.services import claude_accounts as ca
 
     pool["tokens"]["account-pers"] = "sk-ant-oat-LIMITED"
-    pool["state"]["usage"] = {"mac": _usage(0.99), "pers": _usage(0.2, resets_in_h=0.5), "work": _usage(0.4)}
+    pool["doc"].state["usage"] = {"mac": _usage(0.99), "pers": _usage(0.2, resets_in_h=0.5), "work": _usage(0.4)}
+    pool["doc"].conflicts = 1  # the mesh writes the state in between: the usage write retries
     ca.refresh()
     r = client.post(f"/api/claude/sessions/{SID}/messages", json={"text": "hello"}, headers=H).json()
     assert r["account"] == "pers"
@@ -412,35 +486,84 @@ def test_a_run_refused_for_usage_continues_on_another_account(claude, client, po
     calls = [c for c in _calls(claude) if "-p" in c["args"]]
     assert [c["token"] for c in calls] == ["sk-ant-oat-LIMITED", "sk-ant-oat01-work"]
     assert calls[1]["args"][:4] == calls[0]["args"][:4] and calls[1]["text"] == "hello"
+    # the refusal is in the shared state: Genie's claude_accounts and every rotation see it
+    pers = pool["doc"].state["usage"]["pers"]
+    assert pers["limitedUntil"] == "2100-01-01T00:00:00Z" and pers["fiveHour"]["status"] == "rejected"
     st = ca.status()
-    pers = next(a for a in st["accounts"] if a["id"] == "pers")
-    assert pers["limitedUntil"] and not pers["canRun"]
-    assert st["next"] == "work"
+    assert not next(a for a in st["accounts"] if a["id"] == "pers")["canRun"] and st["next"] == "work"
 
 
-def test_the_manual_pick_overrides_rotation_until_set_back_to_auto(claude, client, pool):
-    pool["state"]["usage"] = {"mac": _usage(0.1), "pers": _usage(1.0, status="rejected"), "work": _usage(0.1)}
-    pool["state"]["usage"]["pers"]["limitedUntil"] = pool["state"]["usage"]["pers"]["fiveHour"]["resetsAt"]
+def test_every_account_limited_waits_for_the_reset_instead_of_failing(claude, client, pool):
+    from autobench.services import claude_accounts as ca
+
+    u = pool["doc"].state["usage"]
+    for a in ("mac", "pers", "work"):
+        u[a] = _limited(_usage(1.0, resets_in_h=1 + len(a) / 10))
+    ca.refresh()
+    bus.history.clear()
+    r = client.post(f"/api/claude/sessions/{SID}/messages", json={"text": "hi"}, headers=H)
+    assert r.status_code == 200 and r.json()["state"] == "running" and r.json()["waiting_until"]
+    run = claude_code.runs.get(r.json()["run_id"])
+    time.sleep(0.3)
+    assert run.state == "running" and not [c for c in _calls(claude) if "-p" in c["args"]], "nothing runs before the reset"
+    assert any(m["type"] == "claude.event" and "usage limit" in m["data"].get("text", "") for m in bus.history)
+    # the first account's limit passes: the run starts there
+    pool["doc"].state["usage"]["mac"] = _usage(0.0, resets_in_h=5)
+    assert _wait(lambda: run.state != "running")
+    assert run.state == "done" and run.account == "mac" and run.waiting_until is None
+    assert [c["token"] for c in _calls(claude) if "-p" in c["args"]] == ["sk-ant-oat01-mac"]
+
+
+def test_a_refused_run_with_no_account_left_resumes_after_the_reset(claude, client, pool):
+    from autobench.services import claude_accounts as ca
+
+    pool["tokens"]["account-pers"] = "sk-ant-oat-LIMITED"
+    u = pool["doc"].state["usage"]
+    u.update(mac=_limited(_usage(1.0, resets_in_h=3)), work=_limited(_usage(1.0, resets_in_h=4)),
+             pers=_usage(0.2, resets_in_h=0.5))
+    ca.refresh()
+    r = client.post(f"/api/claude/sessions/{SID}/messages", json={"text": "hello"}, headers=H).json()
+    run = claude_code.runs.get(r["run_id"])
+    assert _wait(lambda: run.waiting_until is not None)
+    assert run.state == "running"
+    pool["doc"].state["usage"]["work"] = _usage(0.1, resets_in_h=5)  # work's window resets
+    assert _wait(lambda: run.state != "running")
+    assert run.state == "done" and run.account == "work"
+    calls = [c for c in _calls(claude) if "-p" in c["args"]]
+    assert [c["token"] for c in calls] == ["sk-ant-oat-LIMITED", "sk-ant-oat01-work"]
+    assert "--resume" in calls[1]["args"]
+
+
+def test_a_waiting_run_can_be_stopped(claude, client, pool):
+    from autobench.services import claude_accounts as ca
+
+    for a in ("mac", "pers", "work"):
+        pool["doc"].state["usage"][a] = _limited(_usage(1.0))
+    ca.refresh()
+    r = client.post(f"/api/claude/sessions/{SID}/messages", json={"text": "hi"}, headers=H).json()
+    assert client.post(f"/api/claude/sessions/{SID}/stop", headers=H).json() == {"stopped": 1}
+    time.sleep(0.2)
+    assert claude_code.runs.get(r["run_id"]).state == "stopped"
+    assert not [c for c in _calls(claude) if "-p" in c["args"]]
+
+
+def test_the_picker_sets_the_vral_altos_pin_until_set_back_to_auto(claude, client, pool):
+    doc = pool["doc"]
     st = client.get("/api/claude/accounts", headers=H).json()
-    assert st["mode"] == "auto" and st["next"] != "pers"
+    assert st["mode"] == "auto" and st["shared"]
     st = client.put("/api/claude/accounts", json={"account": "SiD", "hours": 2}, headers=H).json()
     assert st["mode"] == "pinned" and st["pin"]["accountId"] == "pers" and st["next"] == "pers"
+    assert doc.state["pin"]["accountId"] == "pers" and doc.state["pin"]["setBy"] == "user" and doc.state["pin"]["until"]
     r = client.post(f"/api/claude/sessions/{SID}/messages", json={"text": "hi"}, headers=H).json()
     assert r["account"] == "pers"
     _wait(lambda: not claude_code.runs.active())
+    # a limited pinned account gives way until it resets, as in the mesh
+    doc.state["usage"]["pers"] = _limited(_usage(1.0))
+    assert client.get("/api/claude/accounts?refresh=true", headers=H).json()["next"] != "pers"
     assert client.put("/api/claude/accounts", json={"account": "nobody"}, headers=H).status_code == 400
     assert client.put("/api/claude/accounts", json={"account": "auto"}, headers=H).json()["mode"] == "auto"
+    assert doc.state["pin"] is None and doc.state["sessions"] == [{"id": "s1", "keep": "me"}]
     assert client.get("/api/claude/accounts").status_code in (401, 403), "the picker takes the local-UI guard"
-
-
-def test_every_account_limited_is_reported_not_run(claude, client, pool):
-    u = pool["state"]["usage"]
-    for a in ("mac", "pers", "work"):
-        u[a] = _usage(1.0, status="rejected")
-        u[a]["limitedUntil"] = u[a]["fiveHour"]["resetsAt"]
-    r = client.post(f"/api/claude/sessions/{SID}/messages", json={"text": "hi"}, headers=H)
-    assert r.status_code == 429 and r.json()["code"] == "limited"
-    assert not [c for c in _calls(claude) if "-p" in c["args"]]
 
 
 def test_runs_get_autobench_and_financier_mcps(claude, client, tmp_path, monkeypatch):
@@ -458,7 +581,7 @@ def test_runs_get_autobench_and_financier_mcps(claude, client, tmp_path, monkeyp
     assert cfg["autobench"]["url"].endswith("/mcp") and cfg["autobench"]["headers"][iap.INTERNAL_HEADER]
     assert cfg["financier"] == {"type": "stdio", "command": str(fin), "args": [], "env": {"VA_AGENT": "autobench"}}
     assert oct(os.stat(args[args.index("--mcp-config") + 1]).st_mode & 0o777) == "0o600"
-    assert r["account"] == "host"
+    assert r["account"] == "default", "no pool: the current Claude login"
 
 
 def test_agent_can_read_and_pick_accounts_over_mcp(pool):
@@ -469,3 +592,4 @@ def test_agent_can_read_and_pick_accounts_over_mcp(pool):
     assert "sk-ant" not in json.dumps(st), "tokens never leave the server"
     json.loads(mcp_server.claude_account_use("work", reason="user asked"))
     assert json.loads(mcp_server.claude_accounts_status())["pin"]["setBy"] == mcp_server.AUTHOR
+    assert pool["doc"].state["pin"]["reason"] == "user asked"

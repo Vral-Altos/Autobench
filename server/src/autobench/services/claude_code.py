@@ -49,6 +49,15 @@ _ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
 # variables of this app (keys, account settings) are not handed to the agent's shell
 # variables of this app (keys, account settings) are not handed to the agent's shell, and API-key /
 # third-party provider settings are removed so Claude Code uses the claude.ai login (the subscription)
+# The Vral Altos model defaults (DECISIONS.md 22/12/26; meshes/service_mesh/lib/claude_models.dart and
+# ProcessClaudeLauncher.settingsFor in meshes/agent_mesh/lib/src/launcher.dart): Opus 5.6 at medium effort, falling
+# back to Sonnet 5.6 at high. The effort goes per model in `--settings`, so the fallback keeps its own.
+MODEL = "claude-opus-5-6"
+EFFORT = "medium"
+FALLBACK_MODEL = "claude-sonnet-5-6"
+FALLBACK_EFFORT = "high"
+# how often a run waiting for an account's limit to reset looks again
+WAIT_POLL = 60.0
 _SCRUB = ("AUTOBENCH_", "ALPACA_", "APCA_", "IBKR_", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "ANTHROPIC_API_KEY",
           "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
           "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_OAUTH_TOKEN")
@@ -467,11 +476,12 @@ class Run:
     five_hour: dict | None = None
     seven_day: dict | None = None
     usage_rejected: bool = False
+    waiting_until: str | None = None  # every account at its limit: the run starts (or resumes) at this reset
 
     def public(self) -> dict:
         return {"run_id": self.id, "session_id": self.session_id, "state": self.state, "error": self.error,
                 "started": self.started, "result": self.result, "forked_from": self.forked_from,
-                "account": self.account}
+                "account": self.account, "waiting_until": self.waiting_until}
 
 
 class Runs:
@@ -603,19 +613,75 @@ def create(cwd: str, text: str, name: str | None = None, view: dict | None = Non
 
 
 def _start(run: Run, args: list[str]) -> dict:
-    """Starts [run] on the account the pool chooses (claude_accounts.choose)."""
+    """Starts [run] on the account the pool chooses (claude_accounts.choose). When every account is at its limit it
+    waits for the first reset and starts then, as the mesh parks work (it does not fail)."""
     run.args = list(args)
-    env = _launch(run, args)
+    try:
+        env = _launch(run, args)
+    except claude_accounts.AllAccountsLimited as e:
+        runs.add(run)
+        _waiting(run, e)
+        threading.Thread(target=_wait_and_spawn, args=(run, args), daemon=True).start()
+        return run.public()
     runs.add(run)
     _spawn(run, env)
     return run.public()
 
 
-def _launch(run: Run, args: list[str]) -> dict[str, str]:
-    """Picks the account for this attempt and the full command line; ClaudeError when no account can run."""
+def _waiting(run: Run, e: claude_accounts.AllAccountsLimited) -> None:
+    until = claude_accounts._iso(e.earliest_reset)
+    if (until or "unknown") != run.waiting_until:
+        when = f"the first resets at {until}" if until else "one has room again"
+        _emit(run, {"kind": "notice", "text": f"Every Claude account is at its usage limit; this continues when {when}."})
+    run.waiting_until = until or "unknown"
+    bus.publish("claude.run", run.public())
+
+
+def _wait_for_account(run: Run, args: list[str]) -> dict[str, str] | None:
+    """Blocks until an account can take [run] (some account has room again, or the earliest recorded limit has
+    passed: the Dispatcher's rule), then picks it. None when the run is stopped meanwhile."""
+    while run.state == "running":
+        s = claude_accounts.read()
+        now = claude_accounts._now()
+        reset = claude_accounts.earliest_reset(s, now)
+        if claude_accounts.has_room(s, now) or reset is None or reset <= now:
+            run.tried = []
+            try:
+                env = _launch(run, args, fresh=True)
+                run.waiting_until = None
+                return env
+            except claude_accounts.AllAccountsLimited as e:
+                _waiting(run, e)
+        time.sleep(WAIT_POLL)
+        claude_accounts.refresh()
+    return None
+
+
+def _wait_and_spawn(run: Run, args: list[str]) -> None:
     try:
-        account = claude_accounts.choose(set(run.tried))
+        env = _wait_for_account(run, args)
+        if env is not None:
+            _spawn(run, env)
+            return
+    except ClaudeError as e:
+        run.error = str(e)
+        run.state = "error"
+    except Exception as e:  # never leave a run waiting forever on an unexpected error
+        log.exception("claude run waiting for an account")
+        run.error = str(e)
+        run.state = "error"
+    run.waiting_until = None
+    bus.publish("claude.run", run.public())
+
+
+def _launch(run: Run, args: list[str], fresh: bool = False) -> dict[str, str]:
+    """Picks the account for this attempt and the full command line. AllAccountsLimited when every account is at
+    its limit; ClaudeError when the account cannot be used."""
+    try:
+        account = claude_accounts.choose(set(run.tried), session=run.session_id or run.forked_from, fresh=fresh)
         env = _env(account)
+    except claude_accounts.AllAccountsLimited:
+        raise
     except claude_accounts.AccountError as e:
         raise ClaudeError(str(e), e.status, e.code) from e
     if not account.get("tokenRef"):
@@ -625,7 +691,10 @@ def _launch(run: Run, args: list[str]) -> dict[str, str]:
     run.five_hour = run.seven_day = None
     run.usage_rejected = False
     # as the user configured it: no permission checks (prompts could not be answered from the app anyway)
-    full = [*args, "--dangerously-skip-permissions", "--output-format", "stream-json", "--verbose"]
+    full = [*args, "--dangerously-skip-permissions", "--output-format", "stream-json", "--verbose",
+            "--model", MODEL, "--fallback-model", FALLBACK_MODEL,
+            "--settings", json.dumps({"effortLevel": EFFORT, "modelSettings": {
+                MODEL: {"effortLevel": EFFORT}, FALLBACK_MODEL: {"effortLevel": FALLBACK_EFFORT}}})]
     prompt = _prompt_file()
     if prompt:
         full += ["--append-system-prompt-file", str(prompt)]
@@ -768,7 +837,8 @@ def _pump(run: Run) -> None:
     if run.account:
         try:
             claude_accounts.record(run.account, run.five_hour, run.seven_day, run.usage_rejected,
-                                   bool(code) or bool(run.result and run.result.get("is_error")))
+                                   bool(code) or bool(run.result and run.result.get("is_error")),
+                                   cancelled=run.state == "stopped", session=run.session_id)
         except Exception:
             log.exception("claude account usage")
     if run.state == "running" and run.usage_rejected and _retry(run):
@@ -781,12 +851,19 @@ def _pump(run: Run) -> None:
 
 
 def _retry(run: Run) -> bool:
-    """A run refused for usage continues on another account (once per account); False when none is left."""
+    """A run refused for usage continues on another account (once per account); when every account is at its limit
+    it waits for the first reset and continues then. False when it cannot continue (stopped, no usable account)."""
     was = run.account
     # the session exists now (a new or forked one too): continue it rather than starting another
     args = [run.args[0], "-p", "--resume", run.session_id] if run.session_id else run.args
     try:
-        env = _launch(run, args)
+        try:
+            env = _launch(run, args, fresh=True)
+        except claude_accounts.AllAccountsLimited as e:
+            _waiting(run, e)
+            env = _wait_for_account(run, args)
+            if env is None:
+                return run.state == "stopped" and _published(run)
     except ClaudeError:
         return False
     run.error = None
@@ -798,6 +875,12 @@ def _retry(run: Run) -> bool:
     except ClaudeError as e:
         run.error = str(e)
         return False
+    bus.publish("claude.run", run.public())
+    return True
+
+
+def _published(run: Run) -> bool:
+    run.waiting_until = None
     bus.publish("claude.run", run.public())
     return True
 
