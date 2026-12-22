@@ -451,6 +451,17 @@ def test_rotation_is_the_mesh_rule_and_honours_the_mesh_pin(pool):
     assert ca.choose()["id"] == "pers" and ca.choose(session="sess")["id"] == "work"
 
 
+def test_an_account_near_its_weekly_limit_still_takes_waiting_runs(claude, client, pool):
+    from autobench.services import claude_accounts as ca
+
+    now = ca._now()
+    u = pool["doc"].state["usage"]
+    u.update(mac=_limited(_usage(1.0)), work=_limited(_usage(1.0)), pers=_usage(0.0, seven=0.92))
+    assert ca.is_near_limit(pool["doc"].state, "pers", now) and ca.has_room(pool["doc"].state, now)
+    u["pers"] = _usage(0.0, seven=1.0)
+    assert not ca.has_room(pool["doc"].state, now)
+
+
 def test_runs_use_the_vral_altos_model_defaults(claude, client, pool):
     client.post(f"/api/claude/sessions/{SID}/messages", json={"text": "hi"}, headers=H)
     assert _wait(lambda: not claude_code.runs.active())

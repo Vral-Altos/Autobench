@@ -307,9 +307,18 @@ def is_near_limit(s: dict, account_id: str, now: datetime) -> bool:
     return bool(u) and (switch_due(_window(u, "fiveHour"), now) or _near(_window(u, "sevenDay"), now))
 
 
+def can_take(s: dict, account_id: str, now: datetime) -> bool:
+    """Not refused, its 5-hour window under SWITCH_AT and its 7-day one not used up. Near the 7-day limit still
+    counts: work must not wait while such an account could run it (AccountPool.canTake)."""
+    u = _usage(s, account_id) or {}
+    if _ahead(_time(u.get("limitedUntil")), now) or switch_due(_window(u, "fiveHour"), now):
+        return False
+    week = _window(u, "sevenDay")
+    return not week or used(week, now) < 1
+
+
 def has_room(s: dict, now: datetime) -> bool:
-    return any(not _ahead(_time((_usage(s, a["id"]) or {}).get("limitedUntil")), now)
-               and not is_near_limit(s, a["id"], now) for a in accounts(s) if _usable(a))
+    return any(can_take(s, a["id"], now) for a in accounts(s) if _usable(a))
 
 
 def used(w: dict, now: datetime) -> float:
