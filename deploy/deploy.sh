@@ -37,6 +37,7 @@ gcloud builds submit "$CTX" \
 # The deployed image is recorded in infra/ so a later plain `terraform apply` keeps it.
 printf '# Written by tools/Autobench/deploy/deploy.sh\nautobench_image = "%s"\n' "$IMAGE" \
   > "$VA_ROOT/infra/autobench.auto.tfvars"
-terraform -chdir="$VA_ROOT/infra" apply -input=false -auto-approve
+# Only this service: what else is pending in infra/ is not this deploy's to apply.
+terraform -chdir="$VA_ROOT/infra" apply -input=false -auto-approve -target=google_cloud_run_v2_service.autobench
 echo "Autobench deployed: $IMAGE"
 gcloud run services describe autobench --project="$PROJECT" --region="$REGION" --format='value(status.url)'
