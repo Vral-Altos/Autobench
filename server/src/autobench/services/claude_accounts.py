@@ -6,7 +6,8 @@ holding MeshState: `accounts`, `usage`, `pin`, ...). Autobench reads it for ever
 `usage` (so `claude_accounts` in Genie, its meters and rotation all count Autobench's work), and its account picker
 sets the same pool-wide `pin` as `claude_account_use` with scope "all". Writes are transactions on the document's
 update time, as FirestoreStateStore (meshes/agent_mesh/lib/src/firestore_state_store.dart) does; every other key of
-the state is kept as read. Tokens come from the shared `claude-tokens` secret (mounted file in the cloud).
+the state is kept as read. Which accounts are a last resort is in a document of its own, `agent_mesh/account_policy`
+(mesh builds from before 25/12/26 would drop it from the state); Autobench only reads it, into `lastResort`. Tokens come from the shared `claude-tokens` secret (mounted file in the cloud).
 
 The selection rule is a faithful port of AccountPool (meshes/agent_mesh/lib/src/account_pool.dart) — keep the two in
 step. Autobench's runs are agent turns: Workload.light, preferring the account the session last ran on.
@@ -34,6 +35,7 @@ from .events import bus
 log = logging.getLogger(__name__)
 
 POOL_DOC = "agent_mesh/state"
+POLICY_DOC = "agent_mesh/account_policy"  # {lastResort: [account ids]}, written by the mesh (`setLastResort`)
 DATABASE = "platform"
 _LOCAL_KEY = "claude:mesh-state"  # the stand-in document without the pool
 SECRET = "claude-tokens"
@@ -46,6 +48,8 @@ RECHECK_AFTER = timedelta(minutes=10)
 EXPIRING_WITHIN = timedelta(hours=1)
 EXPIRING_HEADROOM = 0.5
 LIGHT_MIN_HEADROOM = 0.3
+RETURN_FIVE_HOUR_LEFT = 0.25
+RETURN_SEVEN_DAY_LEFT = 0.02
 CURRENT_LOGIN = {"id": "default", "label": "Current Claude login", "tokenRef": None}
 
 LIMIT_TEXT = re.compile(r"usage limit|hit your (\S+ )?limit|limit reached|rate.?limit", re.I)
@@ -112,21 +116,28 @@ class StoreConflict(RuntimeError):
 
 
 def _firestore_load() -> tuple[dict, str | None]:
-    """The mesh state and the document's update time (None: no document yet)."""
+    """The mesh state, with the policy document's `lastResort`, and the state document's update time (None: no
+    document yet)."""
     import httpx
 
     from . import gcp
 
     with httpx.Client(timeout=10) as c:
-        r = c.get(f"{gcp.firestore_base(_project(), DATABASE)}/{POOL_DOC}", headers=gcp.headers(c, _project()))
-    if r.status_code == 404:
-        return {}, None
-    if r.status_code >= 400:
-        raise gcp.GcpError(f"Firestore read of {POOL_DOC} failed ({r.status_code})")
-    body = r.json()
+        def get(path: str) -> dict:
+            r = c.get(f"{gcp.firestore_base(_project(), DATABASE)}/{path}", headers=gcp.headers(c, _project()))
+            if r.status_code == 404:
+                return {}
+            if r.status_code >= 400:
+                raise gcp.GcpError(f"Firestore read of {path} failed ({r.status_code})")
+            return r.json()
+
+        body, policy = get(POOL_DOC), get(POLICY_DOC)
     raw = (body.get("fields") or {}).get("json")
     text = gcp.decode(raw) if raw else None
-    return (json.loads(text) if isinstance(text, str) else {}), body.get("updateTime")
+    state = json.loads(text) if isinstance(text, str) else {}
+    marked = (policy.get("fields") or {}).get("lastResort")
+    state["lastResort"] = (gcp.decode(marked) if marked else None) or []
+    return state, body.get("updateTime")
 
 
 def _firestore_save(state: dict, update_time: str | None) -> bool:
@@ -135,6 +146,7 @@ def _firestore_save(state: dict, update_time: str | None) -> bool:
 
     from . import gcp
 
+    state = {k: v for k, v in state.items() if k != "lastResort"}  # not this document's
     write = {"update": {"name": gcp.doc_name(_project(), DATABASE, POOL_DOC),
                         "fields": {"json": gcp.encode(json.dumps(state)), "updatedAt": gcp.encode(_now())}},
              "updateMask": {"fieldPaths": ["json", "updatedAt"]},
@@ -317,6 +329,20 @@ def can_take(s: dict, account_id: str, now: datetime) -> bool:
     return not week or used(week, now) < 1
 
 
+def last_resort(s: dict) -> set[str]:
+    """The marked accounts; none when every account is marked (AccountPool.lastResort)."""
+    ids = {a["id"] for a in accounts(s) if _usable(a)}
+    marked = ids & set(s.get("lastResort") or [])
+    return set() if marked == ids else marked
+
+
+def has_real_room(s: dict, account_id: str, now: datetime) -> bool:
+    """Enough left for work on a last resort to go back to it (AccountPool.hasRealRoom)."""
+    u = _usage(s, account_id)
+    return (can_take(s, account_id, now) and _left(_window(u, "fiveHour"), now) >= RETURN_FIVE_HOUR_LEFT
+            and _left(_window(u, "sevenDay"), now) >= RETURN_SEVEN_DAY_LEFT)
+
+
 def has_room(s: dict, now: datetime) -> bool:
     return any(can_take(s, a["id"], now) for a in accounts(s) if _usable(a))
 
@@ -371,7 +397,8 @@ def _expiring(s: dict, now: datetime, among: list[dict]) -> dict | None:
 
 def choose_in(s: dict, now: datetime, exclude: set[str] = frozenset(), prefer: str | None = None,
               heavy: bool = False) -> dict:
-    """AccountPool.choose: the pin while it can run and its 5-hour window is under SWITCH_AT; else among accounts not
+    """AccountPool.choose: the pin while it can run and its 5-hour window is under SWITCH_AT; else a last-resort
+    account only when no other can take work (work already on it stays until another has real room); among accounts not
     near a limit, [prefer] (prompt cache) unless another's capacity is about to go unused; for light work the
     soonest reset with LIGHT_MIN_HEADROOM, else the most headroom; when every account is near a limit, the most
     headroom. AllAccountsLimited when none is available."""
@@ -382,6 +409,19 @@ def choose_in(s: dict, now: datetime, exclude: set[str] = frozenset(), prefer: s
     pinned = next((a for a in ok if p and a["id"] == p.get("accountId")), None)
     if pinned and not switch_due(_window(_usage(s, pinned["id"]), "fiveHour"), now):
         return pinned
+
+    last = last_resort(s)
+    if last:
+        able = [a for a in ok if can_take(s, a["id"], now)]
+        ordinary = [a for a in able if a["id"] not in last]
+        home = next((a for a in able if a["id"] == prefer and a["id"] in last), None)
+        if home:
+            roomy = [a for a in ordinary if has_real_room(s, a["id"], now)]
+            if not roomy:
+                return home
+            ok = roomy
+        else:
+            ok = ordinary or able or ok
 
     def room(a: dict) -> float:
         return headroom(s, a["id"], now)
@@ -495,6 +535,7 @@ def status(current: str | None = None) -> dict:
     """As AccountControl.status, plus what the picker needs."""
     s = read()
     now = _now()
+    last = last_resort(s)
     p = pin_for(s, now)
     try:
         nxt = choose_in(s, now)["id"]
@@ -513,6 +554,7 @@ def status(current: str | None = None) -> dict:
             "id": a["id"], "label": a.get("label") or a["id"],
             "credentials": "stored token" if a.get("tokenRef") else "host login",
             "usable": _usable(a), "canRun": _usable(a) and is_available(s, a["id"], now),
+            "lastResort": a["id"] in last,
             "nearLimit": is_near_limit(s, a["id"], now), "headroom": round(max(0, min(1, headroom(s, a["id"], now))) * 100),
             "limitedUntil": _iso(until) if _ahead(until, now) else None,
             "fiveHour": win(_window(u, "fiveHour")), "sevenDay": win(_window(u, "sevenDay")),
@@ -547,6 +589,10 @@ def use(who: str, hours: float | None = None, by: str = "user", reason: str | No
             account = choose_in(s, now, exclude={cur} if cur else set(), heavy=True)
         except AllAccountsLimited as e:
             raise AccountError(f"No other account can run now: {e}") from e
+        last = last_resort(s)
+        if cur and account["id"] in last and cur not in last and can_take(s, cur, now):
+            raise AccountError(f"Only {account['id']} ({account.get('label') or account['id']}) has room besides {cur}, "
+                               "and it is a last resort. To use it all the same, name it.")
     elif q not in ("", "auto"):
         match = [a for a in accounts(s) if a["id"].lower() == q] or \
                 [a for a in accounts(s) if str(a.get("label") or "").lower() == q]

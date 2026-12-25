@@ -451,6 +451,84 @@ def test_rotation_is_the_mesh_rule_and_honours_the_mesh_pin(pool):
     assert ca.choose()["id"] == "pers" and ca.choose(session="sess")["id"] == "work"
 
 
+def test_last_resort_is_the_mesh_rule(pool):
+    """The table of meshes/agent_mesh/test/last_resort_test.dart: change both together."""
+    from datetime import timedelta
+
+    from autobench.services import claude_accounts as ca
+
+    now = ca._now()
+
+    def use(five, week=0.2, reset=4, refused=None):
+        resets = ca._iso(now + timedelta(hours=reset))
+        return {"fiveHour": {"utilization": five, "resetsAt": resets, "status": "allowed"},
+                "sevenDay": {"utilization": week, "resetsAt": ca._iso(now + timedelta(days=3)), "status": "allowed"},
+                "limitedUntil": None if refused is None else resets,
+                "updatedAt": ca._iso(now - timedelta(minutes=refused or 0))}
+
+    def state(x, y, z, marked=("z",), pin=None):
+        return {"accounts": [{"id": i, "label": i.upper(), "tokenRef": f"account-{i}"} for i in "xyz"],
+                "usage": {"x": x, "y": y, "z": z}, "lastResort": list(marked), "pin": pin}
+
+    empty = use(0)
+    soon = use(0, reset=0.5)
+    cases = [
+        ("ordinary first, though the last resort is empty and resets soon", state(use(0.6), use(0.9), soon), None, "x"),
+        ("ordinary accounts near their 7-day limit come before it", state(use(0.1, week=0.95), use(0.97), empty), None, "x"),
+        ("one at its 5-hour limit, one with its week used up", state(use(0.96), use(0.1, week=1), empty), None, "z"),
+        ("refused a while ago is not room", state(use(0.1, refused=11), use(0.1, refused=11), empty), None, "z"),
+        ("a last resort near its own 7-day limit", state(use(0.97), use(0.98), use(0.1, week=0.99)), None, "z"),
+        ("work on it goes back once an ordinary account has real room", state(use(0.97), use(0.7), empty), "z", "y"),
+        ("... though that one is near its 7-day limit", state(use(0.97), use(0.1, week=0.9), empty), "z", "y"),
+        ("... not for a sliver of the 5-hour window", state(use(0.97), use(0.9), empty), "z", "z"),
+        ("... nor of the 7-day one", state(use(0.97), use(0.1, week=0.99), empty), "z", "z"),
+        ("but new work takes the sliver", state(use(0.97), use(0.9), empty), None, "y"),
+        ("a warm session is not drawn to it", state(use(0.6), use(0.97), soon), "x", "x"),
+        ("a pin to it wins", state(use(0), use(0), use(0.5, week=0.9), pin={"accountId": "z"}), None, "z"),
+        ("all marked: as if none were", state(use(0.6), use(0.9), soon, marked="xyz"), None, "z"),
+    ]
+    for name, s, prefer, expected in cases:
+        for heavy in (False, True):
+            assert ca.choose_in(s, now, prefer=prefer, heavy=heavy)["id"] == expected, name
+
+    s = state(use(1, refused=1), use(1, refused=1), empty)
+    assert ca.has_room(s, now)
+    s["usage"]["z"] = use(1, refused=1)
+    assert not ca.has_room(s, now)
+    with pytest.raises(ca.AllAccountsLimited):
+        ca.choose_in(s, now)
+
+
+def test_the_last_resort_mark_is_read_beside_the_state_and_never_written_into_it(monkeypatch):
+    import httpx
+
+    from autobench.services import claude_accounts as ca
+    from autobench.services import gcp
+
+    state = {"accounts": [{"id": i, "label": i, "tokenRef": f"account-{i}"} for i in ("obsid", "pers")], "usage": {}}
+    wrote = []
+
+    def handle(request):
+        if request.method == "POST":
+            wrote.append(json.loads(request.content)["writes"][0])
+            return httpx.Response(200, json={})
+        if request.url.path.endswith("/agent_mesh/account_policy"):
+            return httpx.Response(200, json={"fields": {"lastResort": gcp.encode(["pers"])}})
+        return httpx.Response(200, json={"fields": {"json": gcp.encode(json.dumps(state))},
+                                         "updateTime": "2026-12-25T00:00:00Z"})
+
+    real = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **k: real(transport=httpx.MockTransport(handle)))
+    monkeypatch.setattr(gcp, "headers", lambda *a: {})
+    monkeypatch.setattr(ca, "_pooled", lambda: True)
+    ca.refresh()
+    assert ca.choose()["id"] == "obsid"
+    assert [a["lastResort"] for a in ca.status()["accounts"]] == [False, True]
+    ca.record("obsid", {"utilization": 0.5, "resetsAt": None, "status": "allowed"}, None, False, False)
+    assert wrote[0]["update"]["name"].endswith("/agent_mesh/state")
+    assert "lastResort" not in json.loads(gcp.decode(wrote[0]["update"]["fields"]["json"]))
+
+
 def test_an_account_near_its_weekly_limit_still_takes_waiting_runs(claude, client, pool):
     from autobench.services import claude_accounts as ca
 

@@ -108,6 +108,8 @@ app/                Dart web UI compiled to JS with dart2js (only dependency: pa
   each run's usage goes into `usage` (Genie's `claude_accounts` and its meters count it), the UI picker / MCP
   `claude_account_use` set the pool-wide `pin` (= `claude_account_use` scope "all"). The choice is a faithful port of
   meshes/agent_mesh/lib/src/account_pool.dart (light work, `prefer` = the session's last account) — keep them in step.
+  Accounts marked as last resort (`agent_mesh/account_policy`, set with `va_agent accounts last-resort`; read only here)
+  get a run only when no other account can take it.
   Tokens: Secret Manager `claude-tokens` on the Mac, the mounted file in the cloud, as CLAUDE_CODE_OAUTH_TOKEN. A run
   refused for usage continues on the next account (`--resume`); when every account is at its limit the run waits
   (`waiting_until`) and starts/resumes at the first reset, never fails. Runs use the VA model defaults (Opus 5.6
