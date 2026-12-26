@@ -179,6 +179,19 @@ def test_serves_the_financier_build(build):
         assert "nope" not in c.get("/financier/../secret.txt").text
 
 
+def test_records_of_their_own_leave_the_claude_pool_and_link_out(build, monkeypatch):
+    from autobench.services import claude_accounts
+
+    pool = claude_accounts._project()
+    monkeypatch.setenv("AUTOBENCH_FINANCIER_PROJECT", "va-fsuite-prod")
+    get_settings.cache_clear()
+    assert financier.project() == "va-fsuite-prod" and claude_accounts._project() == pool
+    with TestClient(create_app()) as c:
+        assert c.get("/api/financier/status").json()["url"] == financier.FSUITE_URL
+        for path in ("/financier", "/financier/", "/financier/main.dart.js"):
+            assert c.get(path, follow_redirects=False).headers["location"] == financier.FSUITE_URL
+
+
 def test_not_built():
     with TestClient(create_app()) as c:
         assert c.get("/api/financier/status").json()["ui"]["built"] is False

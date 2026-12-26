@@ -82,6 +82,9 @@ class Settings(BaseSettings):
     # waits twice this before loading, so the one it replaces has stopped writing. 0 = no lease (tests, tools).
     autobench_state_lease_seconds: float = 3.0
     autobench_firebase_project: str = ""
+    # Where Financier's records are, when that is not the project above (F-Suite's own, va-fsuite-prod). Only
+    # Financier's reads follow it: the Claude account pool and the cloud copy stay where they are.
+    autobench_financier_project: str = ""
 
     # Claude page: chat with Claude Code sessions on this machine (runs the `claude` command)
     autobench_claude_chat: bool = True

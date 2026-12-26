@@ -37,6 +37,9 @@ from .gcp import decode  # noqa: F401  (re-exported for callers)
 log = logging.getLogger(__name__)
 
 DEFAULT_PROJECT = "vral-altos"
+# F-Suite's own address. Once its records are in a project of their own, the build served at /financier/ cannot
+# work (localhost may not sign in there, and it has no platform database), so Autobench links to this instead.
+FSUITE_URL = "https://fsuite.vraltos.dev/"
 CACHE_SECONDS = 120
 
 # The collections the link needs (a subset of Financier's model; see its firestore.rules).
@@ -83,7 +86,13 @@ def ui_file(path: str) -> Path | None:
 
 def project() -> str:
     s = get_settings()
-    return s.autobench_firebase_project.strip() or s.autobench_cloud_sync_project.strip() or DEFAULT_PROJECT
+    return (s.autobench_financier_project.strip() or s.autobench_firebase_project.strip()
+            or s.autobench_cloud_sync_project.strip() or DEFAULT_PROJECT)
+
+
+def external_url() -> str | None:
+    """Where Financier is opened instead of the embedded build, or None while the build can be used."""
+    return FSUITE_URL if get_settings().autobench_financier_project.strip() not in ("", DEFAULT_PROJECT) else None
 
 
 def status() -> dict:
@@ -92,6 +101,7 @@ def status() -> dict:
         "ui": {"built": d is not None, "dir": str(d) if d else None,
                "build": "cd ../Financier/app && flutter build web --release --dart-define-from-file=.env"},
         "project": project(),
+        "url": external_url(),
         "cached_at": datetime.fromtimestamp(_cache["at"], timezone.utc).isoformat() if _cache["at"] else None,
     }
 

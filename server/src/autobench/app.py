@@ -1093,10 +1093,12 @@ def create_app() -> FastAPI:
 
     @app.get("/financier", include_in_schema=False)
     def financier_root():
-        return RedirectResponse("/financier/")
+        return RedirectResponse(financier_svc.external_url() or "/financier/")
 
     @app.get("/financier/{path:path}", include_in_schema=False)
     def financier_files(path: str = ""):
+        if url := financier_svc.external_url():
+            return RedirectResponse(url)
         if financier_svc.ui_dir() is None:
             return HTMLResponse(
                 "<!doctype html><meta charset=utf-8><title>Financier</title>"

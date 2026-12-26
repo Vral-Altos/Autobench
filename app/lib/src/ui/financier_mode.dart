@@ -77,6 +77,12 @@ class FinancierFrame {
       replace(root, h('div.loading-block', [h('div.spinner'), h('div.muted', 'Opening Financier…')]));
       final st = await attempt(request('/api/financier/status'));
       _checked = true;
+      final url = st?['url'].s;
+      if (url != null) {
+        _checked = false;
+        replace(root, _elsewhere(url));
+        return;
+      }
       if (st != null && st['ui']['built'].v == false) {
         _checked = false; // look again next time (it may have been built meanwhile)
         replace(root, _notBuilt(st['ui']['build'].s ?? ''));
@@ -157,6 +163,12 @@ class FinancierFrame {
         if (page != null) onOpenPage(page, d['tab'].s);
     }
   }
+
+  HTMLElement _elsewhere(String url) => h('div.empty-state.tall', [
+        icon('wallet', size: 30),
+        h('div', 'Financier is at its own address'),
+        h('a.btn', 'Open F-Suite', {'href': url, 'target': '_blank', 'rel': 'noopener'}),
+      ]);
 
   HTMLElement _notBuilt(String cmd) => h('div.empty-state.tall', [
         icon('wallet', size: 30),

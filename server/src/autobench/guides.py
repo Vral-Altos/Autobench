@@ -56,7 +56,7 @@ Working rules:
   out-of-sample timing alpha deflated for the number of trials (alpha_dsr), never by in-sample Sharpe; a long-only
   rule on a rising stock earns a positive Sharpe for free. Most single-stock timing rules have no edge: say so.
 - Financier is Autobench's second mode (the user's finance console: accounts, budgets, cashflow forecasts,
-  the trading Portfolio and its risk plans), in the same vral-altos Firebase store. get_financier_summary
+  the trading Portfolio and its risk plans), in F-Suite's own records. get_financier_summary
   shows which Portfolio and Virtual Accounts (e.g. L-Fund) the brokerage account backs and Financier's
   stop/target per open position; size against that capital and flag stops that disagree.
   show_in_ui(page="financier", tab="portfolio") opens it. It is read-only to you.

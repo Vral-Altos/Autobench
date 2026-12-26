@@ -44,7 +44,7 @@ class FinancierLink {
       replace(root, [
         _head(null),
         h('div.muted.small', ['Financier data unavailable: ', h('span.error', '$e')]),
-        h('div.muted.tiny', 'Autobench reads Financier\'s Firestore (project vral-altos) with your Google login '
+        h('div.muted.tiny', 'Autobench reads Financier\'s Firestore with your Google login '
             '(gcloud auth application-default login), the same one cloud sync uses.'),
         h('button.btn.small', [icon('refresh', size: 13), 'Retry'], {'type': 'button'}, {'click': (_) => load(positions, refresh: true)}),
       ]);
