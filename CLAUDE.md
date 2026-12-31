@@ -88,6 +88,11 @@ app/                Dart web UI compiled to JS with dart2js (only dependency: pa
   `AUTOBENCH_BROKER=sim` (conftest) — never point tests at a real Gateway. Trading writes require the
   `X-Autobench: 1` header and a loopback Host. The agent must never get tools to approve, change limits,
   arm live or resume.
+- Portfolio metrics (`services/portfolio_metrics.py`, Portfolio page → Index & risk, `/api/portfolio/metrics`, MCP
+  `get_portfolio_metrics`): cash-flow-matched index comparison, flow-adjusted drawdown/volatility, sleeves and the
+  satellite cap (enforced in `trading.check_order` and on enlarging a working entry order; off by default), liquidity
+  tiers, R. Settings live in `app_state` `portfolio.settings` and are user-only (no MCP write tool). A figure that
+  cannot be worked out is null with a `reason`; keep it that way.
 - Financier mode: Financier (tools/Financier, Flutter) is Autobench's second mode, in the same Firebase project
   (`vral-altos`: Financier's data in `(default)`, Autobench's portfolio copy in `platform`). Build it with
   `cd ../Financier/app && flutter build web --release --dart-define-from-file=.env`; Autobench serves that build

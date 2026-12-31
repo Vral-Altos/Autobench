@@ -163,6 +163,14 @@ What you get:
     cash flows). The value-vs-money-put-in and return charts have value and date axes and a shared
     cursor: hover (or use the arrow keys) for the day's value, money put in, gain, the day's change
     and any deposit or withdrawal.
+  - **Index & risk**: is active trading beating an index? Every deposit, withdrawal and transfer is put
+    into an S&P 500 fund and a global equity fund (SPY and VT by default; adjusted prices, that day's
+    exchange rate) on the same day: end values, money- and time-weighted returns, the differences and a
+    chart. Holdings are tagged core, satellite or untagged (by symbol, with an exception per account
+    position); a cap on satellite + untagged warns at 15 % and, only if you turn enforcement on, refuses
+    opening orders above 20 %. Maximum drawdown and 30/90-day volatility leave deposits out; R-multiples
+    use the stop planned at entry (trades without one are counted apart); holdings are grouped by how
+    fast they can be turned into cash. A figure the stored data cannot support shows the reason instead.
   - **Cash flows** and **Imports** (history, remove an import, Flex settings).
 
   For the Flex Query, include: Account Information, Change in NAV, Net Asset Value (NAV) in Base,
@@ -235,7 +243,7 @@ session in a folder you choose.
   `AUTOBENCH_CLAUDE_CHAT=0` turns the feature off, and `AUTOBENCH_CLAUDE_BIN` points to `claude`
   if the server can't find it.
 
-## What the agent can do (85 MCP tools)
+## What the agent can do (86 MCP tools)
 
 | Area | Tools |
 |---|---|
@@ -248,7 +256,7 @@ session in a folder you choose.
 | Market-wide | screen_stocks (~6,000 stocks, 70 fields, filters/expressions/signals), get_stock_snapshot, get_market_breadth, get_sector_performance, save_screen, list_screens, delete_screen |
 | Macro & calendars | get_macro_dashboard (FRED/Treasury/BLS), get_macro_series, get_cross_asset_board, get_earnings_calendar, get_economic_calendar |
 | Alerts & UI | create_alert (price, crossing, daily change, indicator condition), update_alert (move, pause, re-arm), list_alerts, delete_alert, get_alert_inbox, show_in_ui (pages, side panels, Trading/Journal/Portfolio tabs) |
-| Trading | get_portfolio, get_trade_history, preview_order, propose_order (bracket orders for your approval), propose_close_position, propose_order_change (trail a stop, move a limit; for your approval), get_order_tickets, cancel_order, get_journal, get_account_history (read-only) |
+| Trading | get_portfolio, get_trade_history, preview_order, propose_order (bracket orders for your approval), propose_close_position, propose_order_change (trail a stop, move a limit; for your approval), get_order_tickets, cancel_order, get_journal, get_account_history, get_portfolio_metrics (read-only) |
 | Memory | save_analysis, list_analyses, get_analysis, get_track_record (hit rate, R, alpha, Brier calibration), save_note, search_notes, delete_note, list_watchlists, update_watchlist (sections, order, rename), delete_watchlist, scan_watchlist |
 
 Strategies and conditions use a safe expression language, for example
