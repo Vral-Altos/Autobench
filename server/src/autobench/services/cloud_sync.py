@@ -44,6 +44,29 @@ _state: dict[str, Any] = {
 
 # ------------------------------------------------------------------------------ snapshot
 
+def _metrics_snapshot() -> dict:
+    """Additive fields for F-Suite. A failure here must not stop the snapshot."""
+    try:
+        from . import portfolio, portfolio_metrics
+
+        acct = portfolio.default_account()
+        bench = portfolio_metrics.benchmark_comparison(acct)
+        bench.pop("series", None)
+        risk = portfolio_metrics.risk(acct)
+        risk.pop("series", None)
+        s = portfolio_metrics.sleeves(acct)
+        liq = portfolio_metrics.liquidity(acct)
+        liq.pop("holdings", None)
+        r = portfolio_metrics.trade_r()
+        r.pop("trades", None)
+        return {"benchmark_comparison": bench, "risk_metrics": risk, "satellite_cap": s["cap"],
+                "sleeves": {k: s[k] for k in ("account", "source", "as_of", "currency", "total", "cash", "reason", "sleeves")},
+                "liquidity_tiers": liq, "trade_r": r}
+    except Exception:
+        log.exception("Portfolio metrics left out of the snapshot")
+        return {}
+
+
 def build_snapshot() -> dict:
     """What the cloud copy holds: account state, risk limits, trading record."""
     from . import portfolio
@@ -75,6 +98,7 @@ def build_snapshot() -> dict:
         live = trading.overview()
         snap["orders"] = live.get("orders")
         snap["capital"] = live.get("capital")
+    snap.update(_metrics_snapshot())
     return snap
 
 

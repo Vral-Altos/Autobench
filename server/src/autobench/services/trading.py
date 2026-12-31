@@ -28,6 +28,7 @@ from .. import db
 from ..config import get_settings
 from ..schemas import ClosePosition, OrderModify, OrderSpec, TradingSettings
 from ..timeutil import in_regular_session, next_session_close
+from . import portfolio_metrics
 from .broker import DONE_STATUSES, OPEN_STATUSES, Broker, BrokerError, create_broker, parse_ref
 from .events import bus
 
@@ -56,7 +57,7 @@ def _r2(v: float | None) -> float | None:
 
 def check_order(spec: OrderSpec, *, actor: str, account: dict, positions: list[dict], open_orders: list[dict],
                 settings: TradingSettings, price: float | None, orders_today: int, halted: bool,
-                paper: bool | None, live_allowed: bool, armed: bool, connected: bool) -> dict:
+                paper: bool | None, live_allowed: bool, armed: bool, connected: bool, cap: dict | None = None) -> dict:
     """Pure risk check. Returns {ok, errors, warnings, intent, estimate}."""
     lim = settings.limits
     errors: list[str] = []
@@ -160,7 +161,25 @@ def check_order(spec: OrderSpec, *, actor: str, account: dict, positions: list[d
                 warnings.append("No stop-loss: the position will be unprotected")
         elif est.get("risk_pct_equity") is not None and est["risk_pct_equity"] > lim.max_risk_pct:
             errors.append(f"Risk to the stop is {est['risk_pct_equity']:.2f}% of equity (limit {lim.max_risk_pct:g}%)")
+        if cap is not None and cap["sleeve"] != "core":
+            _check_cap(cap, value, equity, errors, warnings, est)
     return {"ok": not errors, "errors": errors, "warnings": warnings, "intent": intent, "estimate": est}
+
+
+def _check_cap(cap: dict, value: float, equity: float, errors: list[str], warnings: list[str], est: dict) -> None:
+    """The satellite cap: satellite plus untagged holdings after this order, as % of the account."""
+    if cap["capped_value"] is None or not equity or equity <= 0:
+        if cap["enforce"]:
+            errors.append("Satellite cap: the account or a holding cannot be valued, so the cap cannot be checked")
+        return
+    pct = (cap["capped_value"] + value) / equity * 100
+    est["satellite_pct_after"] = _r2(pct)
+    text = f"satellite plus untagged holdings would be {pct:.1f}% of the account"
+    if pct > cap["hard_pct"] + 1e-9:
+        msg = f"Satellite cap: {text} (hard level {cap['hard_pct']:g}%)"
+        (errors if cap["enforce"] else warnings).append(msg)
+    elif pct >= cap["warn_pct"]:
+        warnings.append(f"Satellite cap: {text} (warning level {cap['warn_pct']:g}%)")
 
 
 # ===================================================================================== trade history
@@ -256,6 +275,10 @@ def trade_stats(trades: list[dict]) -> dict:
         "profit_factor": round(gross_win / gross_loss, 2) if gross_loss else None,
         "expectancy": round(sum(t["net_pnl"] for t in closed) / len(closed), 2) if closed else None,
         "avg_r": round(sum(rs) / len(rs), 2) if rs else None,
+        "with_planned_stop": len(rs), "without_planned_stop": len(closed) - len(rs),
+        "expectancy_r": round(sum(rs) / len(rs), 2) if rs else None,
+        "expectancy_with_stop": round(sum(t["net_pnl"] for t in closed if t.get("r_multiple") is not None) / len(rs), 2)
+        if rs else None,
         "best": max((t["net_pnl"] for t in closed), default=None), "worst": min((t["net_pnl"] for t in closed), default=None),
         "avg_hold_hours": round(sum(t["holding_seconds"] for t in closed) / len(closed) / 3600, 1) if closed else None,
     }
@@ -481,6 +504,11 @@ class TradingService:
             rows = s.scalars(select(db.OrderTicketRow).where(db.OrderTicketRow.decided_at >= start)).all()
             return sum(1 for r in rows if r.order_ids)
 
+    def _cap(self, symbol: str, ctx: dict) -> dict | None:
+        if not ctx["connected"]:
+            return None
+        return portfolio_metrics.cap_context(symbol, ctx["account"], ctx["positions"], ctx["orders"], self._quote)
+
     def preview(self, spec: OrderSpec, actor: str = "user") -> dict:
         ctx = self._context(spec.symbol)
         price = self._quote(spec.symbol)
@@ -488,7 +516,7 @@ class TradingService:
                           open_orders=ctx["orders"], settings=self.settings(), price=price,
                           orders_today=self._orders_today(), halted=self.halted(), paper=ctx["paper"],
                           live_allowed=get_settings().autobench_allow_live_trading, armed=self._armed,
-                          connected=ctx["connected"])
+                          connected=ctx["connected"], cap=self._cap(spec.symbol, ctx))
         res["mode"] = self.settings().mode
         if actor == "agent" and res["ok"]:
             res["would"] = "submit" if self._auto_ok(ctx["paper"]) else "await_approval"
@@ -730,9 +758,28 @@ class TradingService:
             px = self._quote(o["symbol"])
             if pos and px and ((pos["qty"] > 0 and patch.stop_price >= px) or (pos["qty"] < 0 and patch.stop_price <= px)):
                 raise ValueError(f"A stop at {patch.stop_price} is through the market ({px:.2f}) and would trigger at once")
+        if patch.qty is not None and patch.qty > o["qty"] and o.get("role") in (None, "entry"):
+            self._check_cap_increase(o, patch)
         res = self._broker().modify(order_id, qty=patch.qty, limit_price=patch.limit_price, stop_price=patch.stop_price)
         self._audit(actor, "modify", o["symbol"], o.get("ticket_id"), {"order_id": order_id, **patch.model_dump(exclude_none=True)})
         return res
+
+    def _check_cap_increase(self, o: dict, patch: OrderModify) -> None:
+        """Growing a working entry order is new exposure: hold it to the satellite cap too."""
+        ctx = self._context(o["symbol"])
+        held = next((p["qty"] for p in ctx["positions"] if p["symbol"] == o["symbol"]), 0)
+        if held * (1 if o["side"] == "buy" else -1) < 0:
+            return  # reduces a position
+        cap = self._cap(o["symbol"], ctx)
+        price = patch.limit_price or patch.stop_price or o.get("limit_price") or o.get("stop_price") or self._quote(o["symbol"])
+        if cap is None or cap["sleeve"] == "core":
+            return
+        errors: list[str] = []
+        fx = ctx["account"].get("usd_to_base") or 1.0
+        # the context already counts the order at its present size
+        _check_cap(cap, (patch.qty - o["qty"]) * (price or 0) * fx, ctx["account"].get("net_liquidation") or 0, errors, [], {})
+        if errors:
+            raise ValueError(errors[0])
 
     def close_position(self, symbol: str, req: ClosePosition, actor: str = "user") -> dict:
         symbol = symbol.upper()
@@ -856,10 +903,12 @@ class TradingService:
             except Exception:
                 prices = {}
         for t in trades:
-            stop = next((stops[i] for i in t["ticket_ids"] if i in stops), None)
+            stop = stops.get(parse_ref(t["fills"][0].get("ref"))[0])  # the order that opened the trade
+            if stop and t["entry_avg"] and (t["entry_avg"] - stop) * (1 if t["side"] == "long" else -1) <= 0:
+                stop = None  # not on the losing side of the entry: no risk was planned
             t["planned_stop"] = stop
             if stop and t["entry_avg"]:
-                risk = abs(t["entry_avg"] - stop) * t["max_qty"]
+                risk = abs(t["entry_avg"] - stop) * t["max_qty"] * t["multiplier"]
                 t["r_multiple"] = round(t["net_pnl"] / risk, 2) if risk and t["status"] == "closed" else None
             else:
                 t["r_multiple"] = None

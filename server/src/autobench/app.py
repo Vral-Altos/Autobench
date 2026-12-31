@@ -25,7 +25,7 @@ from .schemas import OrderModify, OrderSpec
 from .services import alerts as alerts_svc
 from .services import claude_accounts, claude_code
 from .services import financier as financier_svc
-from .services import journal, portfolio
+from .services import journal, portfolio, portfolio_metrics
 from .services.statements import StatementError
 from .services import analyses, annotations, backtest, fundamentals, macro, market, market_context, screener
 from .services import scheduler, technicals, workspace
@@ -791,6 +791,18 @@ def create_app() -> FastAPI:
                              end: str | None = None, limit: int = 1000):
         return {"account": account or portfolio.default_account(),
                 "items": portfolio.cash_flows(account, kind, start, end, limit)}
+
+    @app.get("/api/portfolio/metrics")
+    def portfolio_metrics_all(account: str | None = None, period: str | None = "all"):
+        return portfolio_metrics.metrics(account, period)
+
+    @app.get("/api/portfolio/settings")
+    def portfolio_settings():
+        return portfolio_metrics.settings().model_dump()
+
+    @app.post("/api/portfolio/settings", dependencies=guard)
+    def portfolio_settings_set(body: dict):
+        return portfolio_metrics.update_settings(body).model_dump()
 
     @app.get("/api/portfolio/imports")
     def portfolio_imports():

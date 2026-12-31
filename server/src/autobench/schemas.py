@@ -284,3 +284,42 @@ class BrokerConnection(BaseModel):
 class AccountSelect(BaseModel):
     model_config = ConfigDict(extra="forbid")
     account: str = Field(min_length=1, max_length=32)
+
+
+# ------------------------------------------------------------------------------ portfolio metrics
+
+Sleeve = Literal["core", "satellite", "untagged"]
+Tier = Literal["now", "days", "weeks", "locked", "illiquid"]
+
+
+class Benchmark(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    symbol: str = Field(min_length=1, max_length=20)
+    currency: str = Field("USD", pattern="^[A-Z]{3}$", description="Currency the fund is priced in")
+
+    @field_validator("symbol")
+    @classmethod
+    def _sym(cls, v: str) -> str:
+        return v.strip().upper()
+
+
+class PortfolioSettings(BaseModel):
+    """User-only: benchmarks, sleeve tags, the satellite cap and liquidity overrides. `by_position` keys are
+    "<account>:<symbol>" and win over `by_symbol`."""
+
+    model_config = ConfigDict(extra="forbid")
+    sp500: Benchmark = Field(default_factory=lambda: Benchmark(symbol="SPY"))
+    global_equity: Benchmark = Field(default_factory=lambda: Benchmark(symbol="VT"))
+    satellite_warn_pct: float = Field(15, gt=0, le=100)
+    satellite_hard_pct: float = Field(20, gt=0, le=100)
+    satellite_enforce: bool = False
+    sleeves_by_symbol: dict[str, Sleeve] = Field(default_factory=dict)
+    sleeves_by_position: dict[str, Sleeve] = Field(default_factory=dict)
+    tiers_by_symbol: dict[str, Tier] = Field(default_factory=dict)
+    tiers_by_position: dict[str, Tier] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _levels(self) -> "PortfolioSettings":
+        if self.satellite_warn_pct > self.satellite_hard_pct:
+            raise ValueError("The warning level cannot be above the hard level")
+        return self

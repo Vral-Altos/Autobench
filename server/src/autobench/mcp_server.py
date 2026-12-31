@@ -22,7 +22,7 @@ from .services import financier as financier_svc
 from .services import news as news_svc
 from .services import options as options_svc
 from .services import alerts as alerts_svc
-from .services import chart_layers, claude_accounts, claude_code, journal, macro, patterns, portfolio, risk, screener, technicals, workspace
+from .services import chart_layers, claude_accounts, claude_code, journal, macro, patterns, portfolio, portfolio_metrics, risk, screener, technicals, workspace
 from .services.events import bus
 from .services.trading import trading
 from .services.qbench import confluence as qconf
@@ -1541,6 +1541,43 @@ def get_journal(
             return journal.drawings(days, symbol)
         case _:
             return journal.notes(symbol)
+
+
+@tool()
+def get_portfolio_metrics(
+    section: Annotated[Literal["all", "benchmark", "risk", "sleeves", "liquidity", "trade_r"], Field()] = "all",
+    account: Annotated[str | None, Field(description="Account id (default: the selected / most recent one)")] = None,
+    period: Annotated[Literal["1m", "3m", "6m", "ytd", "1y", "3y", "5y", "all"], Field(description="benchmark only")] = "all",
+) -> Any:
+    """Use when asked whether the user's active trading beats just buying an index, how risky the account is, how
+    much is speculative, or how quickly money could be taken out. benchmark: the same deposits and withdrawals
+    put into an S&P 500 fund and a global equity fund on the same days (end values, money- and time-weighted
+    returns, differences). risk: maximum drawdown and 30/90-day volatility, unaffected by deposits. sleeves:
+    core / satellite / untagged with the satellite cap. liquidity: now / days / weeks / locked / illiquid.
+    trade_r: R-multiples from the stop planned at entry (trades without one are counted apart). A null figure
+    comes with a `reason`: report the reason, never estimate it. Tags and cap settings are the user's to
+    change (Portfolio page)."""
+    match section:
+        case "benchmark":
+            res = portfolio_metrics.benchmark_comparison(account, period)
+            res["series"] = res["series"][-40:]
+            return res
+        case "risk":
+            res = portfolio_metrics.risk(account)
+            res["series"] = res["series"][-40:]
+            return res
+        case "sleeves":
+            return portfolio_metrics.sleeves(account)
+        case "liquidity":
+            return portfolio_metrics.liquidity(account)
+        case "trade_r":
+            return portfolio_metrics.trade_r()
+        case _:
+            res = portfolio_metrics.metrics(account, period)
+            res["benchmark"]["series"] = res["benchmark"]["series"][-40:]
+            res["risk"]["series"] = []
+            res["trade_r"]["trades"] = res["trade_r"]["trades"][:20]
+            return res
 
 
 @tool()

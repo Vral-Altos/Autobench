@@ -21,7 +21,7 @@ from sqlalchemy import select
 
 from .. import db
 from ..db import AnnotationRow, session_scope
-from . import workspace
+from . import portfolio_metrics, workspace
 from .annotations import to_dict as annotation_dict
 from .market import get_bars
 
@@ -275,7 +275,10 @@ def performance(days: int = 365) -> dict:
         "avg_mae": avg([t["analysis"]["in_trade"]["mae"] for t in closed if t.get("analysis", {}).get("in_trade")]),
     }
     eq = trading.equity(days)
-    eq_dd, eq_dd_pct = _max_drawdown([e["net_liquidation"] for e in eq if e.get("net_liquidation")])
+    # flow-adjusted: a deposit or withdrawal is neither a gain nor a drawdown
+    acct_risk = portfolio_metrics.risk(trading._account_filter(), days=days)
+    dd_acct = acct_risk["drawdown"] or {}
+    eq_dd, eq_dd_pct = dd_acct.get("max_drawdown_value"), dd_acct.get("max_drawdown_pct")
     return {
         "days": days, "account": res.get("account"), "stats": stats,
         "period": {"closed_trades": len(closed), "net_pnl": round(sum(t["net_pnl"] for t in closed), 2),
@@ -284,7 +287,8 @@ def performance(days: int = 365) -> dict:
                    "avg_hold_hours_losers": avg([t["holding_seconds"] / 3600 for t in losses]),
                    "avg_return_pct": avg([t.get("return_pct") for t in closed])},
         "exits": exits, "curve": curve,
-        "equity": {"points": eq[-500:], "max_drawdown": round(eq_dd, 2), "max_drawdown_pct": round(eq_dd_pct, 2)},
+        "equity": {"points": eq[-500:], "max_drawdown": eq_dd, "max_drawdown_pct": eq_dd_pct,
+                   "reason": acct_risk["reason"] or acct_risk["drawdown_reason"], "note": acct_risk["note"]},
         "by_symbol": by_symbol, "by_side": by_side, "by_month": by_month, "by_weekday": by_weekday, "by_source": by_source,
     }
 
