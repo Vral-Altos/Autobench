@@ -980,6 +980,38 @@ button.panel-title:hover { background: var(--hover); }
   text-align: center; color: var(--text-muted); }
 .pf-drop.over { border-color: var(--accent); background: var(--accent-soft); color: var(--text); }
 .pf-howto ol { margin: 0; padding-left: 18px; display: grid; gap: 6px; }
+.pf-line-spx, .pf-line-global, .pf-line-dd { fill: none; stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+.pf-line-spx { stroke: #eab308; }
+.pf-line-global { stroke: #a78bfa; }
+.pf-line-dd { stroke: var(--down); }
+.pc-dot.pf-line-spx, .pf-dot.pf-line-spx { background: #eab308; }
+.pc-dot.pf-line-global, .pf-dot.pf-line-global { background: #a78bfa; }
+.pc-dot.pf-line-dd { background: var(--down); }
+.pf-dot.pf-line-nav { background: var(--accent); }
+.pf-dot.pf-line-contrib { background: #38bdf8; }
+@media (max-width: 480px) {
+  .portfolio-page .tr-tabs { flex-wrap: wrap; }
+  .pf-index .pf-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+.pf-overview.pf-index { padding: 10px 12px 14px; }
+.pf-index .jr-section { display: grid; gap: 10px; min-width: 0; }
+.pf-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); gap: 10px; }
+.pf-cards.pf-tiers { grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr)); }
+.pf-card { display: grid; gap: 3px; align-content: start; padding: 10px 12px; background: var(--panel-2); border-radius: var(--radius); min-width: 0; overflow-wrap: anywhere; }
+.pf-cap { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; }
+.pf-cap.warning b { color: var(--warn, #eab308); }
+.pf-cap.over b { color: var(--down); }
+.pf-capbar { position: relative; height: 10px; border-radius: 5px; background: var(--panel-2); }
+.pf-capbar span { position: absolute; inset: 0 auto 0 0; border-radius: 5px; background: var(--up); }
+.pf-capbar span.warning { background: var(--warn, #eab308); }
+.pf-capbar span.over { background: var(--down); }
+.pf-capbar i { position: absolute; top: -3px; bottom: -3px; width: 2px; background: var(--warn, #eab308); }
+.pf-capbar i.hard { background: var(--down); }
+.pf-tag { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; padding: 6px 0; border-bottom: 1px solid var(--border); }
+.pf-tag b { min-width: 64px; }
+.portfolio-page .pf-tag select { width: auto; }
+.pf-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr)); gap: 10px; }
+.pf-form label { display: grid; gap: 4px; font-size: 12.5px; color: var(--text-muted); }
 .badge.pf-k-deposit { color: #38bdf8; }
 .badge.pf-k-withdrawal { color: var(--down); }
 .badge.pf-k-dividend, .badge.pf-k-interest { color: var(--up); }

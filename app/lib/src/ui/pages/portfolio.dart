@@ -20,9 +20,12 @@ import '../trading_state.dart';
 import 'financier_link.dart';
 import 'portfolio_chart.dart';
 
+part 'portfolio_index.dart';
+
 const _tabs = [
   ('overview', 'Overview'),
   ('performance', 'Performance'),
+  ('index', 'Index & risk'),
   ('cash', 'Cash flows'),
   ('imports', 'Imports'),
 ];
@@ -142,6 +145,7 @@ class PortfolioPage {
     try {
       content = switch (_tab) {
         'performance' => await _performance(),
+        'index' => await _index(),
         'cash' => await _cash(),
         'imports' => await _imports(),
         _ => await _overview(),
